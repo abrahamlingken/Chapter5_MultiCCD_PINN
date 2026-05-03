@@ -1,0 +1,7 @@
+# New file for: Chapter5_MultiCCD_PINN scaffold
+torch
+numpy
+scipy
+matplotlib
+numba
+pytest

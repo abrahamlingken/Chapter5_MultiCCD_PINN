@@ -1,0 +1,276 @@
+===== fix_bc_v1_weighted =====
+conda : Access is denied.
+所在位置 行:2 字符: 31
++ ... INS='true'; conda run -n radiative-transport-pinns python Current\Tra ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Access is denied.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+The system cannot find the file specified.
+Could Not Find D:\anaconda3\envs\radiative-transport-pinns\Library\etc\OpenCL\vendors\temp.txt
+
+{
+  "case": "TH_A_PureAbsorption",
+  "case_id": "TH_A",
+  "quality": "smoke",
+  "run_mode": "execute_training",
+  "execute_training": true,
+  "training_performed": true,
+  "seed": 7,
+  "device": "cuda",
+  "radiance_mode": "normalized",
+  "residual_weighting": {
+    "lambda_bc": 10.0,
+    "lambda_rte_adam": 0.05,
+    "lambda_rte_lbfgs": 0.25,
+    "radiance_scale_mode": "implicit_normalized",
+    "source_scale_mode": "implicit_normalized",
+    "residual_scale_mode": "implicit_normalized",
+    "reference_temperature_k": 1200.0,
+    "explicit_radiance_scale": null,
+    "explicit_source_scale": null,
+    "explicit_residual_scale": null,
+    "notes": [
+      "Smoke uses normalized radiance so the PDE is already dimensionless up to the transport coefficients.",
+      "The warm-up keeps lambda_RTE below lambda_BC on purpose to avoid residual dominance in tiny validation runs."
+    ]
+  },
+  "loss_scaling_controls": {
+    "lambda_bc": 10.0,
+    "lambda_rte_adam": 0.05,
+    "lambda_rte_lbfgs": 0.25,
+    "radiance_scale_mode": "implicit_normalized",
+    "source_scale_mode": "implicit_normalized",
+    "residual_scale_mode": "implicit_normalized",
+    "reference_temperature_k": 1200.0,
+    "explicit_radiance_scale": null,
+    "explicit_source_scale": null,
+    "explicit_residual_scale": null
+  },
+  "physics_model": "single_band_thermal_rte_stage1b2",
+  "n_coll": 256,
+  "n_boundary": 768,
+  "training_seconds": 7.2924277782440186,
+  "history_length": 400,
+  "last_metrics": {
+    "loss_total": 0.7466421127319336,
+    "loss_bc_raw": 0.0329802967607975,
+    "loss_rte_raw": 1.6673567295074463,
+    "loss_bc_weighted": 0.329802967607975,
+    "loss_rte_weighted": 0.4168391823768616,
+    "lambda_bc": 10.0,
+    "lambda_rte": 0.25,
+    "residual_chunk_size": 256,
+    "stage": "lbfgs",
+    "step": 200
+  },
+  "training_monitor_history_length": 4,
+  "latest_boundary_monitor": {
+    "overall": {
+      "count": 5999,
+      "mean": 0.07688408498305303,
+      "std": 0.19574770869660552,
+      "rmse": 0.2103053208638632,
+      "q50": 0.0686584934592247,
+      "q90": 0.3250789225101471,
+      "q95": 0.4211705505847929,
+      "max": 0.9432920217514038,
+      "min": -0.7100273966789246,
+      "positive_fraction": 0.656276046007668,
+      "sampled_boundary_points": 12000,
+      "sampled_inflow_points": 5999,
+      "target_value": 0.0
+    },
+    "by_surface_mean": {
+      "x_minus": 0.07278653927054346,
+      "x_plus": 0.09433941055035246,
+      "y_minus": 0.0935198348794741,
+      "y_plus": 0.06704675798118115,
+      "z_minus": 0.06662313825413042,
+      "z_plus": 0.06560547019905237
+    },
+    "by_sdotn_mean": [
+      {
+        "bin_left": -1.001,
+        "bin_right": -0.8,
+        "mean": -0.013583222919145807,
+        "count": 1349
+      },
+      {
+        "bin_left": -0.8,
+        "bin_right": -0.6,
+        "mean": 0.0059118933165173155,
+        "count": 956
+      },
+      {
+        "bin_left": -0.6,
+        "bin_right": -0.4,
+        "mean": 0.0634933246514981,
+        "count": 986
+      },
+      {
+        "bin_left": -0.4,
+        "bin_right": -0.2,
+        "mean": 0.1211143196043041,
+        "count": 1116
+      },
+      {
+        "bin_left": -0.2,
+        "bin_right": 0.0,
+        "mean": 0.18869867577679514,
+        "count": 1524
+      }
+    ]
+  },
+  "latest_short_path_monitor": {
+    "number_of_rays": 6,
+    "mean_signed_diff": 0.049634991079134716,
+    "mean_abs_diff": 0.09701999764612183,
+    "rmse": 0.10759805198977444,
+    "mean_raw": 0.16713808849453926,
+    "mean_ref": 0.11750309741540454,
+    "count_above_1": 0
+  },
+  "artifact_summary": {
+    "model_init": "model_init.pt",
+    "model_after_adam": "model_after_adam.pt",
+    "model_after_adam_state_dict": "model_after_adam_state_dict.pt",
+    "model_final": "model_final.pt",
+    "model_state_dict": "model_state_dict.pt",
+    "model_latest": "model_final.pt"
+  }
+}
+
+
+===== fix_bc_v2_weighted_balanced =====
+{
+  "case": "TH_A_PureAbsorption",
+  "case_id": "TH_A",
+  "quality": "smoke",
+  "run_mode": "execute_training",
+  "execute_training": true,
+  "training_performed": true,
+  "seed": 7,
+  "device": "cuda",
+  "radiance_mode": "normalized",
+  "residual_weighting": {
+    "lambda_bc": 5.0,
+    "lambda_rte_adam": 0.1,
+    "lambda_rte_lbfgs": 1.0,
+    "radiance_scale_mode": "implicit_normalized",
+    "source_scale_mode": "implicit_normalized",
+    "residual_scale_mode": "implicit_normalized",
+    "reference_temperature_k": 1200.0,
+    "explicit_radiance_scale": null,
+    "explicit_source_scale": null,
+    "explicit_residual_scale": null,
+    "notes": [
+      "Smoke uses normalized radiance so the PDE is already dimensionless up to the transport coefficients.",
+      "The warm-up keeps lambda_RTE below lambda_BC on purpose to avoid residual dominance in tiny validation runs."
+    ]
+  },
+  "loss_scaling_controls": {
+    "lambda_bc": 5.0,
+    "lambda_rte_adam": 0.1,
+    "lambda_rte_lbfgs": 1.0,
+    "radiance_scale_mode": "implicit_normalized",
+    "source_scale_mode": "implicit_normalized",
+    "residual_scale_mode": "implicit_normalized",
+    "reference_temperature_k": 1200.0,
+    "explicit_radiance_scale": null,
+    "explicit_source_scale": null,
+    "explicit_residual_scale": null
+  },
+  "physics_model": "single_band_thermal_rte_stage1b2",
+  "n_coll": 256,
+  "n_boundary": 1536,
+  "training_seconds": 6.6362082958221436,
+  "history_length": 400,
+  "last_metrics": {
+    "loss_total": 1.030336618423462,
+    "loss_bc_raw": 0.11679528653621674,
+    "loss_rte_raw": 0.44636020064353943,
+    "loss_bc_weighted": 0.5839764326810837,
+    "loss_rte_weighted": 0.44636020064353943,
+    "lambda_bc": 5.0,
+    "lambda_rte": 1.0,
+    "residual_chunk_size": 256,
+    "stage": "lbfgs",
+    "step": 200
+  },
+  "training_monitor_history_length": 4,
+  "latest_boundary_monitor": {
+    "overall": {
+      "count": 5999,
+      "mean": 0.21640244854611343,
+      "std": 0.27545308379856753,
+      "rmse": 0.35029190842908997,
+      "q50": 0.22252745926380157,
+      "q90": 0.5673961758613586,
+      "q95": 0.6594097197055815,
+      "max": 1.096587061882019,
+      "min": -0.7964565753936768,
+      "positive_fraction": 0.7831305217536256,
+      "sampled_boundary_points": 12000,
+      "sampled_inflow_points": 5999,
+      "target_value": 0.0
+    },
+    "by_surface_mean": {
+      "x_minus": 0.25786635938112146,
+      "x_plus": 0.185093234544215,
+      "y_minus": 0.2966708938676523,
+      "y_plus": 0.1680786085277796,
+      "z_minus": 0.17669787958000752,
+      "z_plus": 0.21132052475139343
+    },
+    "by_sdotn_mean": [
+      {
+        "bin_left": -1.001,
+        "bin_right": -0.8,
+        "mean": 0.09424531173714891,
+        "count": 1349
+      },
+      {
+        "bin_left": -0.8,
+        "bin_right": -0.6,
+        "mean": 0.14317030108155815,
+        "count": 956
+      },
+      {
+        "bin_left": -0.6,
+        "bin_right": -0.4,
+        "mean": 0.21269600583017476,
+        "count": 986
+      },
+      {
+        "bin_left": -0.4,
+        "bin_right": -0.2,
+        "mean": 0.28227978966142114,
+        "count": 1116
+      },
+      {
+        "bin_left": -0.2,
+        "bin_right": 0.0,
+        "mean": 0.3451801252421823,
+        "count": 1524
+      }
+    ]
+  },
+  "latest_short_path_monitor": {
+    "number_of_rays": 6,
+    "mean_signed_diff": 0.1520263793464134,
+    "mean_abs_diff": 0.2068561991849088,
+    "rmse": 0.24669227956850748,
+    "mean_raw": 0.26952947676181793,
+    "mean_ref": 0.11750309741540454,
+    "count_above_1": 0
+  },
+  "artifact_summary": {
+    "model_init": "model_init.pt",
+    "model_after_adam": "model_after_adam.pt",
+    "model_after_adam_state_dict": "model_after_adam_state_dict.pt",
+    "model_final": "model_final.pt",
+    "model_state_dict": "model_state_dict.pt",
+    "model_latest": "model_final.pt"
+  }
+}

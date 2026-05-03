@@ -1,0 +1,40 @@
+﻿{
+  "case": "TH_A_PureAbsorption",
+  "case_id": "TH_A",
+  "quality": "smoke",
+  "run_mode": "dry_run",
+  "execute_training": false,
+  "training_performed": false,
+  "seed": 7,
+  "device": "cpu",
+  "radiance_mode": "normalized",
+  "residual_weighting": {
+    "lambda_bc": 1.0,
+    "lambda_rte_adam": 0.05,
+    "lambda_rte_lbfgs": 0.25,
+    "training_scale_mode": "none",
+    "radiance_scale_mode": "implicit_normalized",
+    "source_scale_mode": "implicit_normalized",
+    "residual_scale_mode": "implicit_normalized",
+    "reference_temperature_k": 1200.0,
+    "explicit_radiance_scale": null,
+    "explicit_source_scale": null,
+    "explicit_residual_scale": null,
+    "notes": [
+      "Smoke uses normalized radiance so the PDE is already dimensionless up to the transport coefficients.",
+      "The warm-up keeps lambda_RTE below lambda_BC on purpose to avoid residual dominance in tiny validation runs."
+    ]
+  },
+  "physics_model": "single_band_thermal_rte_stage1b1",
+  "n_coll": 256,
+  "n_boundary": 192,
+  "training_seconds": 0.0,
+  "history_length": 0,
+  "last_metrics": null,
+  "artifact_summary": {
+    "model_init": "model_init.pt",
+    "model_final": null,
+    "model_state_dict": "model_state_dict.pt",
+    "model_latest": "model_init.pt"
+  }
+}

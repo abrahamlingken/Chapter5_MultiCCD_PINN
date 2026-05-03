@@ -1,0 +1,7 @@
+{
+  "imports": "ok",
+  "generate_dataset_callable": true,
+  "run_evaluation_callable": true,
+  "pairwise_changed_points": 1,
+  "scale_ratio_mean": 0.5
+}

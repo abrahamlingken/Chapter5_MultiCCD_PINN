@@ -1,0 +1,21 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/root/Chapter5_MultiCCD_PINN/Current/Training/train_3d_thermal_forward.py", line 1639, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "/root/Chapter5_MultiCCD_PINN/Current/Training/train_3d_thermal_forward.py", line 1627, in main
+    result = train_single_case(
+             ^^^^^^^^^^^^^^^^^^
+  File "/root/Chapter5_MultiCCD_PINN/Current/Training/train_3d_thermal_forward.py", line 1077, in train_single_case
+    x_b, y_b, boundary_sampling_summary = _generate_training_boundary_batch(
+                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/Chapter5_MultiCCD_PINN/Current/Training/train_3d_thermal_forward.py", line 343, in _generate_training_boundary_batch
+    x_b, y_b, summary = sample_surface_sdotn_balanced_boundary_batch(
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/Chapter5_MultiCCD_PINN/Current/Training/formal_forward_helpers.py", line 209, in sample_surface_sdotn_balanced_boundary_batch
+    normals, surface_names = compute_boundary_normals_and_names(coords[:, :3])
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/Chapter5_MultiCCD_PINN/Current/Training/formal_forward_helpers.py", line 97, in compute_boundary_normals_and_names
+    raise ValueError("Point is not on a recognized unit-cube boundary face.")
+ValueError: Point is not on a recognized unit-cube boundary face.

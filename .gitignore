@@ -1,0 +1,37 @@
+# Python / pytest
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest_tmp*/
+
+# Editor / OS
+.vscode/
+.DS_Store
+
+# Large binary artifacts and training outputs
+*.pt
+*.pth
+*.npy
+*.npz
+*.pkl
+*.mat
+*.tar.gz
+
+# Local archives / audit bundles / sendout packages
+_fix_bc_effect_audit_bundle/
+_logic_audit_bundle_stage2a_physics/
+Chapter5_*_Sendout_*/
+Chapter5_Audit_Sendout_*/
+Chapter5_*_2026*/
+Codex_Stage2A_R_Prompt.md
+
+# Generated scientific outputs
+Artifacts/
+Results/
+
+# Local reference package and large PDFs
+反问题_透射黑体/
+*.pdf
+
+# Misc local notes that do not need code-state versioning
+project tree.txt

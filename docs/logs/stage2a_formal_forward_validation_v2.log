@@ -1,0 +1,3 @@
+minimum_formal_candidate_gate=FAIL
+thesis_grade_forward_gate=FAIL
+formal_forward_validation=Artifacts/Forward_Formal_Validation/TH_A_PureAbsorption/formal_fixbc2_v2/formal_forward_validation_summary.json

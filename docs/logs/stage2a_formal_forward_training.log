@@ -1,0 +1,547 @@
+{
+  "case": "TH_A_PureAbsorption",
+  "case_id": "TH_A",
+  "quality": "formal_fixbc2",
+  "run_mode": "execute_training",
+  "execute_training": true,
+  "training_performed": true,
+  "seed": 42,
+  "seed_index": 0,
+  "run_name": "formal_fixbc2_v1",
+  "output_layout": "formal_candidate",
+  "device": "cuda",
+  "radiance_mode": "normalized",
+  "residual_weighting": {
+    "lambda_bc": 6.0,
+    "lambda_rte_adam": 0.25,
+    "lambda_rte_lbfgs": 1.25,
+    "lambda_bound": 0.15,
+    "radiance_scale_mode": "implicit_normalized",
+    "source_scale_mode": "implicit_normalized",
+    "residual_scale_mode": "implicit_normalized",
+    "reference_temperature_k": 1200.0,
+    "explicit_radiance_scale": null,
+    "explicit_source_scale": null,
+    "explicit_residual_scale": null,
+    "notes": [
+      "Balanced BC-PDE schedule continues the Fix-BC v2 direction instead of the strong-BC hammer used in v1.",
+      "Soft boundedness is active as a training regularizer only and is never used as post-hoc clipping proof."
+    ]
+  },
+  "loss_scaling_controls": {
+    "lambda_bc": 6.0,
+    "lambda_rte_adam": 0.25,
+    "lambda_rte_lbfgs": 1.25,
+    "lambda_bound": 0.15,
+    "radiance_scale_mode": "implicit_normalized",
+    "source_scale_mode": "implicit_normalized",
+    "residual_scale_mode": "implicit_normalized",
+    "reference_temperature_k": 1200.0,
+    "explicit_radiance_scale": null,
+    "explicit_source_scale": null,
+    "explicit_residual_scale": null
+  },
+  "physics_model": "single_band_thermal_rte_stage1b2",
+  "n_coll": 2048,
+  "n_boundary": 2048,
+  "training_seconds": 17.9450945854187,
+  "history_length": 50,
+  "last_metrics": {
+    "loss_total": 3.757944107055664,
+    "loss_bc_raw": 0.45179662108421326,
+    "loss_rte_raw": 0.8376611471176147,
+    "loss_bc_weighted": 2.7107797265052795,
+    "loss_rte_weighted": 1.0470764338970184,
+    "loss_bound_negative": 6.1966338762431405e-06,
+    "loss_bound_above_1": 0.0005805097171105444,
+    "loss_bound_total": 0.0005867063300684094,
+    "loss_bound_weighted": 8.800594951026141e-05,
+    "lambda_bc": 6.0,
+    "lambda_rte": 1.25,
+    "lambda_bound": 0.15,
+    "residual_chunk_size": 1024,
+    "stage": "lbfgs",
+    "step": 30
+  },
+  "training_monitor_history_length": 4,
+  "latest_boundary_monitor": {
+    "overall": {
+      "count": 498,
+      "mean": 0.6550162131767197,
+      "std": 0.18594999954234379,
+      "rmse": 0.6808991422040179,
+      "q50": 0.6442090272903442,
+      "q90": 0.9032011449337006,
+      "q95": 0.9936933606863021,
+      "max": 1.1834592819213867,
+      "min": 0.15418076515197754,
+      "positive_fraction": 1.0,
+      "negative_count": 0,
+      "negative_fraction": 0.0,
+      "count_above_1": 24,
+      "fraction_above_1": 0.04819277108433735,
+      "sampled_boundary_points": 1000,
+      "sampled_inflow_points": 498,
+      "target_value": 0.0
+    },
+    "by_surface_mean": {
+      "x_minus": 0.7748828162165249,
+      "x_plus": 0.6589565801333233,
+      "y_minus": 0.5527591645717621,
+      "y_plus": 0.5461452761328364,
+      "z_minus": 0.7322857332665745,
+      "z_plus": 0.6659702699631452
+    },
+    "by_sdotn_mean": [
+      {
+        "bin_left": -1.001,
+        "bin_right": -0.8,
+        "mean": 0.6443906177242263,
+        "count": 119
+      },
+      {
+        "bin_left": -0.8,
+        "bin_right": -0.6,
+        "mean": 0.6260249661160754,
+        "count": 77
+      },
+      {
+        "bin_left": -0.6,
+        "bin_right": -0.4,
+        "mean": 0.649264757335186,
+        "count": 80
+      },
+      {
+        "bin_left": -0.4,
+        "bin_right": -0.2,
+        "mean": 0.6513627476018408,
+        "count": 92
+      },
+      {
+        "bin_left": -0.2,
+        "bin_right": 0.0,
+        "mean": 0.6895246245260314,
+        "count": 127
+      }
+    ]
+  },
+  "latest_short_path_monitor": {
+    "number_of_rays": 6,
+    "mean_signed_diff": 0.6577520015235373,
+    "mean_abs_diff": 0.6577520015235373,
+    "rmse": 0.6799588413534452,
+    "mean_raw": 0.775255098938942,
+    "mean_ref": 0.11750309741540454,
+    "count_above_1": 0
+  },
+  "latest_micro_ray_monitor": {
+    "number_of_rays": 48,
+    "overall_mean_abs_diff": 0.25588862330739987,
+    "overall_rmse": 0.361069812928564,
+    "overall_mean_signed_diff": 0.14993792514383128,
+    "boundedness": {
+      "count": 48,
+      "min": 0.43109890818595886,
+      "max": 1.2013452053070068,
+      "mean": 0.8986387252807617,
+      "std": 0.16487149098910223,
+      "q01": 0.4443899291753769,
+      "q99": 1.1974006962776185,
+      "negative_count": 0,
+      "negative_fraction": 0.0,
+      "count_above_1": 10,
+      "fraction_above_1": 0.20833333333333334
+    },
+    "per_category": {
+      "long_axial_path": {
+        "count": 6,
+        "mean_raw": 0.9554299612840017,
+        "mean_ref": 0.9932620530009145,
+        "mean_signed_diff": -0.037832091716912854,
+        "mean_abs_diff": 0.07946335306961501,
+        "max_abs_diff": 0.12489378405810647,
+        "q95_abs_diff": 0.11896212375760701,
+        "count_above_1": 1,
+        "negative_count": 0
+      },
+      "near_tangent_path": {
+        "count": 18,
+        "mean_raw": 0.9377984172768064,
+        "mean_ref": 0.919114716665658,
+        "mean_signed_diff": 0.0186837006111482,
+        "mean_abs_diff": 0.15648957683533854,
+        "max_abs_diff": 0.28317358299663364,
+        "q95_abs_diff": 0.27538463341120384,
+        "count_above_1": 6,
+        "negative_count": 0
+      },
+      "oblique_path": {
+        "count": 12,
+        "mean_raw": 0.9229051371415457,
+        "mean_ref": 0.9839894127863822,
+        "mean_signed_diff": -0.06108427564483652,
+        "mean_abs_diff": 0.09736198027988861,
+        "max_abs_diff": 0.17296719542162198,
+        "q95_abs_diff": 0.16783835960525562,
+        "count_above_1": 3,
+        "negative_count": 0
+      },
+      "short_path": {
+        "count": 12,
+        "mean_raw": 0.787237157424291,
+        "mean_ref": 0.13551068626239518,
+        "mean_signed_diff": 0.6517264711618957,
+        "mean_abs_diff": 0.6517264711618957,
+        "max_abs_diff": 0.822988280891938,
+        "q95_abs_diff": 0.8174472943243413,
+        "count_above_1": 0,
+        "negative_count": 0
+      }
+    }
+  },
+  "latest_reference_validation": {
+    "per_preset": {
+      "GI_LOW_INFO_4CAM_16x16": {
+        "number_of_rays": 400,
+        "mean_abs_diff": 0.1912220729865549,
+        "max_abs_diff": 0.6401386714805408,
+        "relative_l2": 0.3189135008592183,
+        "rmse": 0.2508662125110053,
+        "mean_signed_diff": 0.08173935840617251,
+        "q95_abs_diff": 0.5382053109300925,
+        "negative_count": 0,
+        "negative_fraction": 0.0,
+        "count_above_1": 50,
+        "fraction_above_1": 0.125
+      },
+      "GI_MID_INFO_8CAM_24x24": {
+        "number_of_rays": 1792,
+        "mean_abs_diff": 0.24487960415658946,
+        "max_abs_diff": 1.0710468889075235,
+        "relative_l2": 0.44500557802698704,
+        "rmse": 0.3447206622113603,
+        "mean_signed_diff": 0.15683504936099513,
+        "q95_abs_diff": 0.8145333092054714,
+        "negative_count": 0,
+        "negative_fraction": 0.0,
+        "count_above_1": 345,
+        "fraction_above_1": 0.19252232142857142
+      },
+      "GI_HIGH_INFO_12CAM_32x32": {
+        "number_of_rays": 4272,
+        "mean_abs_diff": 0.20125731419057447,
+        "max_abs_diff": 1.0884830315946286,
+        "relative_l2": 0.34477279436724817,
+        "rmse": 0.281009089350759,
+        "mean_signed_diff": 0.1101624309842945,
+        "q95_abs_diff": 0.6510066637431959,
+        "negative_count": 0,
+        "negative_fraction": 0.0,
+        "count_above_1": 894,
+        "fraction_above_1": 0.20926966292134833
+      }
+    },
+    "aggregate": {
+      "mean_relative_l2": 0.36956395775115114,
+      "mean_mean_abs_diff": 0.21245299711123958,
+      "mean_negative_fraction": 0.0,
+      "mean_above_1_fraction": 0.1755973281166399
+    }
+  },
+  "latest_random_validation": {
+    "number_of_rays": 512,
+    "mean_abs_diff": 0.15834854343151605,
+    "rmse": 0.2219531931529767,
+    "mean_signed_diff": 0.03869268484099389,
+    "relative_l2": 0.25594019754358477,
+    "boundedness": {
+      "count": 512,
+      "min": 0.40689438581466675,
+      "max": 1.3075684309005737,
+      "mean": 0.8750584270455875,
+      "std": 0.1721311034709401,
+      "q01": 0.4635526004433632,
+      "q99": 1.2430590510368345,
+      "negative_count": 0,
+      "negative_fraction": 0.0,
+      "count_above_1": 114,
+      "fraction_above_1": 0.22265625
+    }
+  },
+  "latest_boundedness_monitor": {
+    "rows": [
+      {
+        "name": "boundary_inflow",
+        "negative_fraction": 0.0,
+        "fraction_above_1": 0.04819277108433735
+      },
+      {
+        "name": "micro_rays",
+        "negative_fraction": 0.0,
+        "fraction_above_1": 0.20833333333333334
+      },
+      {
+        "name": "same_ray_reference_suite",
+        "negative_fraction": 0.0,
+        "fraction_above_1": 0.1755973281166399
+      },
+      {
+        "name": "random_validation_rays",
+        "negative_fraction": 0.0,
+        "fraction_above_1": 0.22265625
+      }
+    ],
+    "aggregate": {
+      "mean_negative_fraction": 0.0,
+      "mean_above_1_fraction": 0.16369492063357766
+    }
+  },
+  "best_validation_label": "after_adam",
+  "best_validation_score": 3.627785281302952,
+  "best_validation_snapshot": {
+    "label": "after_adam",
+    "boundary_monitor": {
+      "overall": {
+        "count": 495,
+        "mean": 0.4259861102609923,
+        "std": 0.07316355820046865,
+        "rmse": 0.4322234056409297,
+        "q50": 0.4245905876159668,
+        "q90": 0.5158212423324585,
+        "q95": 0.5522719383239746,
+        "max": 0.6852861046791077,
+        "min": 0.22663845121860504,
+        "positive_fraction": 1.0,
+        "negative_count": 0,
+        "negative_fraction": 0.0,
+        "count_above_1": 0,
+        "fraction_above_1": 0.0,
+        "sampled_boundary_points": 1000,
+        "sampled_inflow_points": 495,
+        "target_value": 0.0
+      },
+      "by_surface_mean": {
+        "x_minus": 0.4114147085873854,
+        "x_plus": 0.46408819194350925,
+        "y_minus": 0.3993131174760706,
+        "y_plus": 0.41553734831603956,
+        "z_minus": 0.41392522976722246,
+        "z_plus": 0.4524099640548229
+      },
+      "by_sdotn_mean": [
+        {
+          "bin_left": -1.001,
+          "bin_right": -0.8,
+          "mean": 0.4239297970237895,
+          "count": 117
+        },
+        {
+          "bin_left": -0.8,
+          "bin_right": -0.6,
+          "mean": 0.42657252479540675,
+          "count": 76
+        },
+        {
+          "bin_left": -0.6,
+          "bin_right": -0.4,
+          "mean": 0.42773976251482965,
+          "count": 80
+        },
+        {
+          "bin_left": -0.4,
+          "bin_right": -0.2,
+          "mean": 0.42600108765893513,
+          "count": 90
+        },
+        {
+          "bin_left": -0.2,
+          "bin_right": 0.0,
+          "mean": 0.42688251950312406,
+          "count": 128
+        }
+      ]
+    },
+    "short_path_monitor": {
+      "number_of_rays": 6,
+      "mean_signed_diff": 0.32735146506583984,
+      "mean_abs_diff": 0.32735146506583984,
+      "rmse": 0.33026085212613887,
+      "mean_raw": 0.4448545624812444,
+      "mean_ref": 0.11750309741540454,
+      "count_above_1": 0
+    },
+    "micro_ray_monitor": {
+      "number_of_rays": 48,
+      "overall_mean_abs_diff": 0.4289430253051058,
+      "overall_rmse": 0.44152351124966016,
+      "overall_mean_signed_diff": -0.2727399009925193,
+      "boundedness": {
+        "count": 48,
+        "min": 0.29080066084861755,
+        "max": 0.6216427683830261,
+        "mean": 0.4759608991444111,
+        "std": 0.07677952061792732,
+        "q01": 0.29244538754224775,
+        "q99": 0.6203705883026123,
+        "negative_count": 0,
+        "negative_fraction": 0.0,
+        "count_above_1": 0,
+        "fraction_above_1": 0.0
+      },
+      "per_category": {
+        "long_axial_path": {
+          "count": 6,
+          "mean_raw": 0.50856880346934,
+          "mean_ref": 0.9932620530009145,
+          "mean_signed_diff": -0.4846932495315745,
+          "mean_abs_diff": 0.4846932495315745,
+          "max_abs_diff": 0.6058733169913167,
+          "q95_abs_diff": 0.5856392537236089,
+          "count_above_1": 0,
+          "negative_count": 0
+        },
+        "near_tangent_path": {
+          "count": 18,
+          "mean_raw": 0.48342307574219173,
+          "mean_ref": 0.919114716665658,
+          "mean_signed_diff": -0.43569164092346635,
+          "mean_abs_diff": 0.43569164092346635,
+          "max_abs_diff": 0.6273709614617556,
+          "q95_abs_diff": 0.6250517187821517,
+          "count_above_1": 0,
+          "negative_count": 0
+        },
+        "oblique_path": {
+          "count": 12,
+          "mean_raw": 0.47650764634211856,
+          "mean_ref": 0.9839894127863822,
+          "mean_signed_diff": -0.5074817664442636,
+          "mean_abs_diff": 0.5074817664442636,
+          "max_abs_diff": 0.6299730538429477,
+          "q95_abs_diff": 0.6142440773357778,
+          "count_above_1": 0,
+          "negative_count": 0
+        },
+        "short_path": {
+          "count": 12,
+          "mean_raw": 0.4479169348875682,
+          "mean_ref": 0.13551068626239518,
+          "mean_signed_diff": 0.3124062486251729,
+          "mean_abs_diff": 0.3124062486251729,
+          "max_abs_diff": 0.38378233635382153,
+          "q95_abs_diff": 0.3774925306734471,
+          "count_above_1": 0,
+          "negative_count": 0
+        }
+      }
+    },
+    "reference_validation": {
+      "per_preset": {
+        "GI_LOW_INFO_4CAM_16x16": {
+          "number_of_rays": 400,
+          "mean_abs_diff": 0.3260201792337233,
+          "max_abs_diff": 0.7160716607598612,
+          "relative_l2": 0.4935401888135598,
+          "rmse": 0.38823241272648473,
+          "mean_signed_diff": -0.30305392449010776,
+          "q95_abs_diff": 0.617140407186803,
+          "negative_count": 0,
+          "negative_fraction": 0.0,
+          "count_above_1": 0,
+          "fraction_above_1": 0.0
+        },
+        "GI_MID_INFO_8CAM_24x24": {
+          "number_of_rays": 1792,
+          "mean_abs_diff": 0.36809020375399076,
+          "max_abs_diff": 0.7191638723388374,
+          "relative_l2": 0.5260966336741715,
+          "rmse": 0.4075373184116123,
+          "mean_signed_diff": -0.2545956356715631,
+          "q95_abs_diff": 0.6351982635783803,
+          "negative_count": 0,
+          "negative_fraction": 0.0,
+          "count_above_1": 0,
+          "fraction_above_1": 0.0
+        },
+        "GI_HIGH_INFO_12CAM_32x32": {
+          "number_of_rays": 4272,
+          "mean_abs_diff": 0.3679983328993705,
+          "max_abs_diff": 0.7207168850082507,
+          "relative_l2": 0.5050962889598888,
+          "rmse": 0.411681694478123,
+          "mean_signed_diff": -0.3182979365070557,
+          "q95_abs_diff": 0.6392457509259505,
+          "negative_count": 0,
+          "negative_fraction": 0.0,
+          "count_above_1": 0,
+          "fraction_above_1": 0.0
+        }
+      },
+      "aggregate": {
+        "mean_relative_l2": 0.50824437048254,
+        "mean_mean_abs_diff": 0.35403623862902817,
+        "mean_negative_fraction": 0.0,
+        "mean_above_1_fraction": 0.0
+      }
+    },
+    "random_validation": {
+      "number_of_rays": 512,
+      "mean_abs_diff": 0.40894309975891197,
+      "rmse": 0.43884592951822127,
+      "mean_signed_diff": -0.3547214653751768,
+      "relative_l2": 0.5120053842052062,
+      "boundedness": {
+        "count": 512,
+        "min": 0.26281243562698364,
+        "max": 0.7201470136642456,
+        "mean": 0.46245979936793447,
+        "std": 0.08625025351931633,
+        "q01": 0.2886230334639549,
+        "q99": 0.6736414647102356,
+        "negative_count": 0,
+        "negative_fraction": 0.0,
+        "count_above_1": 0,
+        "fraction_above_1": 0.0
+      }
+    },
+    "boundedness_monitor": {
+      "rows": [
+        {
+          "name": "boundary_inflow",
+          "negative_fraction": 0.0,
+          "fraction_above_1": 0.0
+        },
+        {
+          "name": "micro_rays",
+          "negative_fraction": 0.0,
+          "fraction_above_1": 0.0
+        },
+        {
+          "name": "same_ray_reference_suite",
+          "negative_fraction": 0.0,
+          "fraction_above_1": 0.0
+        },
+        {
+          "name": "random_validation_rays",
+          "negative_fraction": 0.0,
+          "fraction_above_1": 0.0
+        }
+      ],
+      "aggregate": {
+        "mean_negative_fraction": 0.0,
+        "mean_above_1_fraction": 0.0
+      }
+    },
+    "validation_score": 3.627785281302952
+  },
+  "artifact_summary": {
+    "model_init": "model_init.pt",
+    "model_after_adam": "model_after_adam.pt",
+    "model_after_adam_state_dict": "model_after_adam_state_dict.pt",
+    "model_final": "model_final.pt",
+    "model_state_dict": "model_state_dict.pt",
+    "model_best_by_validation": "model_best_by_validation.pt",
+    "model_best_by_validation_state_dict": "model_best_by_validation_state_dict.pt",
+    "model_latest": "model_final.pt"
+  }
+}
