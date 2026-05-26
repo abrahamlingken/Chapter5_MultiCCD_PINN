@@ -14,6 +14,10 @@ PROJECT_ROOT = SCRIPT_PATH.parents[2]
 
 try:
     from Current.Observation.value_contracts import compute_pairwise_change_stats  # noqa: E402
+    from Current.Utils.error_metrics import (  # noqa: E402
+        relative_error_statistics,
+        safe_relative_l2,
+    )
     from Current.Utils.io_formats import (  # noqa: E402
         STAGE1C_OBSERVATION_FIELDS,
         load_json,
@@ -25,6 +29,10 @@ except ModuleNotFoundError:
     if project_root_str not in sys.path:
         sys.path.insert(0, project_root_str)
     from Current.Observation.value_contracts import compute_pairwise_change_stats  # noqa: E402
+    from Current.Utils.error_metrics import (  # noqa: E402
+        relative_error_statistics,
+        safe_relative_l2,
+    )
     from Current.Utils.io_formats import (  # noqa: E402
         STAGE1C_OBSERVATION_FIELDS,
         load_json,
@@ -61,18 +69,6 @@ def _assert_same_ray_table(dataset_ray_table: dict[str, np.ndarray], reference_r
             raise ValueError(f"Ray-table shape mismatch for field '{field}': {left.shape} vs {right.shape}")
         if not _ray_field_equal(left, right):
             raise ValueError(f"Ray-table value mismatch for field '{field}'.")
-
-
-def _safe_relative_l2(delta: np.ndarray, reference: np.ndarray, *, atol: float = 1.0e-12) -> float | None:
-    reference_norm = float(np.linalg.norm(reference))
-    delta_norm = float(np.linalg.norm(delta))
-    if reference_norm > float(atol):
-        return float(delta_norm / reference_norm)
-    if delta_norm <= float(atol):
-        return 0.0
-    return None
-
-
 def _pearson_corr(left: np.ndarray, right: np.ndarray, *, atol: float = 1.0e-12) -> float | None:
     left = np.asarray(left, dtype=np.float64).reshape(-1)
     right = np.asarray(right, dtype=np.float64).reshape(-1)
@@ -99,7 +95,7 @@ def _subset_summary(
     number_of_rays = int(pred.size)
     negative_count = int(np.count_nonzero(pred < 0.0))
     above_one_count = int(np.count_nonzero(pred > 1.0))
-    return {
+    summary = {
         "number_of_rays": number_of_rays,
         "mean_abs_diff": float(np.mean(abs_diff)),
         "max_abs_diff": float(np.max(abs_diff)),
@@ -110,6 +106,8 @@ def _subset_summary(
         "count_above_1": above_one_count,
         "fraction_above_1": float(above_one_count / max(1, number_of_rays)),
     }
+    summary.update(relative_error_statistics(pred, ref))
+    return summary
 
 
 def _group_summary(
@@ -224,7 +222,7 @@ def _comparison_summary(
         "q90_abs_diff": float(np.quantile(abs_diff, 0.90)),
         "q95_abs_diff": float(np.quantile(abs_diff, 0.95)),
         "q99_abs_diff": float(np.quantile(abs_diff, 0.99)),
-        "relative_l2": _safe_relative_l2(diff, reference),
+        "relative_l2": safe_relative_l2(diff, reference),
         "pearson_corr": _pearson_corr(predicted, reference),
         "reference_norm_l2": float(np.linalg.norm(reference)),
         "prediction_norm_l2": float(np.linalg.norm(predicted)),
@@ -265,6 +263,7 @@ def _comparison_summary(
             "Raw-vs-ref and active-vs-ref are intentionally kept separate in Stage 2A / 2A.R.",
         ],
     }
+    summary.update(relative_error_statistics(predicted, reference))
     return summary
 
 

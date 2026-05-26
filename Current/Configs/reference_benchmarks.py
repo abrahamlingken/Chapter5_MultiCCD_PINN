@@ -34,9 +34,9 @@ REFERENCE_BENCHMARKS: dict[str, ReferenceBenchmarkConfig] = {
         reference_type="analytic",
         wavelength_handling="single_band_case_default",
         notes=(
-            "Independent pure-absorption benchmark for a constant-kappa, "
-            "constant-temperature unit cube. Uses the closed-form "
-            "characteristic solution on the same observation rays."
+            "Independent pure-absorption benchmark for a constant-kappa unit "
+            "cube with the active Chapter 5 case-default temperature field. "
+            "Uses a high-order characteristic integral on the same observation rays."
         ),
     ),
     "REF_PURE_ABS_UNIT_CUBE_RAY_INTEGRAL": ReferenceBenchmarkConfig(
@@ -50,7 +50,8 @@ REFERENCE_BENCHMARKS: dict[str, ReferenceBenchmarkConfig] = {
         wavelength_handling="single_band_case_default",
         notes=(
             "Independent pure-absorption benchmark on the same rays using a "
-            "numerical line integral along characteristics rather than the "
+            "numerical midpoint line integral along characteristics with the "
+            "active Chapter 5 case-default temperature field rather than the "
             "PINN inference path."
         ),
     ),
@@ -66,6 +67,35 @@ REFERENCE_BENCHMARKS: dict[str, ReferenceBenchmarkConfig] = {
         notes=(
             "Placeholder only for future scattering-reference structure. "
             "No independent scattering benchmark is implemented in Stage 2A."
+        ),
+    ),
+    "REF_SCATTERING_FORWARD_PINN": ReferenceBenchmarkConfig(
+        reference_name="REF_SCATTERING_FORWARD_PINN",
+        case_name="TH_B_IsotropicScattering",
+        geometry_name="unit_cube",
+        kappa=0.5,
+        sigma_s=4.5,
+        boundary_type="cold_vacuum_inflow",
+        reference_type="forward_pinn_synthetic_measurement",
+        wavelength_handling="single_band_case_default",
+        notes=(
+            "Synthetic detector measurements exported from a trained scattering "
+            "forward PINN. This is not an independent analytic reference; it is "
+            "intended to drive simulated inverse experiments when sigma_s > 0."
+        ),
+    ),
+    "REF_FORWARD_PINN_DATASET": ReferenceBenchmarkConfig(
+        reference_name="REF_FORWARD_PINN_DATASET",
+        case_name="case_agnostic",
+        geometry_name="unit_cube",
+        kappa=0.0,
+        sigma_s=0.0,
+        boundary_type="case_configured",
+        reference_type="forward_pinn_synthetic_measurement",
+        wavelength_handling="single_band_case_default",
+        notes=(
+            "Case-agnostic alias used by inverse loaders to consume "
+            "CCD_Synthetic/<case>/<preset>/I_exa.npy as detector measurements."
         ),
     ),
 }

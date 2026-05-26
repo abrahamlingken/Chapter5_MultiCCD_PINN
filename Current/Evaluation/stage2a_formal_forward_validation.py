@@ -30,6 +30,7 @@ try:
         REFERENCE_NAME,
         build_random_validation_ray_table,
     )
+    from Current.Utils.error_metrics import relative_error_statistics  # noqa: E402
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import load_json, load_ray_table_npz, save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir  # noqa: E402
@@ -48,6 +49,7 @@ except ModuleNotFoundError:
         REFERENCE_NAME,
         build_random_validation_ray_table,
     )
+    from Current.Utils.error_metrics import relative_error_statistics  # noqa: E402
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import load_json, load_ray_table_npz, save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir  # noqa: E402
@@ -59,6 +61,10 @@ DEFAULT_FIXBC_V2_RUN = "fix_bc_v2_weighted_balanced"
 DEFAULT_OUTPUT_DIR = (
     get_artifacts_dir() / "Forward_Formal_Validation" / DEFAULT_CASE / DEFAULT_RUN_NAME
 )
+
+
+def _is_high_information_preset(preset_name: str) -> bool:
+    return "HIGH" in str(preset_name).upper()
 
 
 def _path_relative_to_project(path_like) -> str:
@@ -101,7 +107,7 @@ def _same_ray_metrics(predicted: np.ndarray, reference: np.ndarray) -> dict[str,
     negative_count = int(np.count_nonzero(predicted < 0.0))
     above_one_count = int(np.count_nonzero(predicted > 1.0))
     size = max(1, int(predicted.size))
-    return {
+    summary = {
         "number_of_rays": int(predicted.size),
         "mean_abs_diff": float(np.mean(abs_diff)),
         "max_abs_diff": float(np.max(abs_diff)),
@@ -116,6 +122,8 @@ def _same_ray_metrics(predicted: np.ndarray, reference: np.ndarray) -> dict[str,
         "min_prediction": float(np.min(predicted)),
         "max_prediction": float(np.max(predicted)),
     }
+    summary.update(relative_error_statistics(predicted, reference))
+    return summary
 
 
 def compute_gate_decision(summary: dict[str, object]) -> dict[str, object]:
@@ -134,7 +142,7 @@ def compute_gate_decision(summary: dict[str, object]) -> dict[str, object]:
         ),
         "high_mean_abs_diff_not_worse_than_baseline_plus_5pct": all(
             (
-                row["preset_name"] != "GI_HIGH_INFO_12CAM_32x32"
+                not _is_high_information_preset(str(row["preset_name"]))
                 or float(row["mean_abs_diff"]) <= float(row["baseline_raw_mean_abs_diff"]) * 1.05
             )
             for row in preset_rows
@@ -155,7 +163,7 @@ def compute_gate_decision(summary: dict[str, object]) -> dict[str, object]:
         "all_presets_mean_abs_diff_lt_0p08": all(float(row["mean_abs_diff"]) < 0.08 for row in preset_rows),
         "high_mean_abs_diff_not_worse_than_baseline": all(
             (
-                row["preset_name"] != "GI_HIGH_INFO_12CAM_32x32"
+                not _is_high_information_preset(str(row["preset_name"]))
                 or float(row["mean_abs_diff"]) <= float(row["baseline_raw_mean_abs_diff"])
             )
             for row in preset_rows
@@ -484,12 +492,12 @@ def _review_report(summary: dict[str, object]) -> str:
         "",
         "## 4. LOW / MID / HIGH",
         "",
-        "| preset | formal relative_l2 | baseline relative_l2 | fixbc_v2 relative_l2 | formal mean_abs_diff | baseline mean_abs_diff | fixbc_v2 mean_abs_diff |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| preset | formal mean_relative_error | formal max_relative_error | formal relative_rmse | formal relative_l2 | baseline relative_l2 | fixbc_v2 relative_l2 | formal mean_abs_diff | baseline mean_abs_diff | fixbc_v2 mean_abs_diff |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in summary["preset_rows"]:
         lines.append(
-            f"| {row['preset_name']} | {row['relative_l2']:.6f} | {row['baseline_raw_relative_l2']:.6f} | {row['fixbc_v2_raw_relative_l2']:.6f} | {row['mean_abs_diff']:.6f} | {row['baseline_raw_mean_abs_diff']:.6f} | {row['fixbc_v2_raw_mean_abs_diff']:.6f} |"
+            f"| {row['preset_name']} | {row['mean_relative_error']:.6f} | {row['max_relative_error']:.6f} | {row['relative_rmse']:.6f} | {row['relative_l2']:.6f} | {row['baseline_raw_relative_l2']:.6f} | {row['fixbc_v2_raw_relative_l2']:.6f} | {row['mean_abs_diff']:.6f} | {row['baseline_raw_mean_abs_diff']:.6f} | {row['fixbc_v2_raw_mean_abs_diff']:.6f} |"
         )
     lines.extend(
         [
@@ -664,6 +672,11 @@ def run_formal_forward_validation(args: argparse.Namespace) -> dict[str, object]
         csv_rows.append(
             {
                 "preset_name": row["preset_name"],
+                "mean_relative_error": row["mean_relative_error"],
+                "max_relative_error": row["max_relative_error"],
+                "relative_rmse": row["relative_rmse"],
+                "relative_error_valid_count": row["relative_error_valid_count"],
+                "relative_error_valid_fraction": row["relative_error_valid_fraction"],
                 "relative_l2": row["relative_l2"],
                 "mean_abs_diff": row["mean_abs_diff"],
                 "baseline_raw_relative_l2": row["baseline_raw_relative_l2"],

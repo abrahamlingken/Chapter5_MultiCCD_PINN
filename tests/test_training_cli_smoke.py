@@ -28,6 +28,15 @@ def test_training_cli_help() -> None:
     assert "--lambda-bc" in result.stdout
     assert "--lambda-rte-adam" in result.stdout
     assert "--lambda-rte-lbfgs" in result.stdout
+    assert "--adam-early-stop-patience" in result.stdout
+    assert "--collocation-resample-interval" in result.stdout
+    assert "--disable-adaptive-sampling" in result.stdout
+    assert "--adaptive-candidate-count" in result.stdout
+    assert "--quadrature-weight-mode" in result.stdout
+    assert "--boundedness-penalty-mode" in result.stdout
+    assert "--enable-second-stage" in result.stdout
+    assert "--second-stage-output-transform" in result.stdout
+    assert "--second-stage-lbfgs-max-iter" in result.stdout
 
 
 def test_training_cli_dry_run_writes_stage1b_artifacts() -> None:
@@ -76,5 +85,58 @@ def test_training_cli_dry_run_writes_stage1b_artifacts() -> None:
         assert training_info["residual_weighting"]["lambda_rte_adam"] == 0.2
         assert training_info["residual_weighting"]["lambda_rte_lbfgs"] == 0.9
         assert training_info["loss_scaling_controls"]["residual_scale_mode"] == "implicit_normalized"
+    finally:
+        shutil.rmtree(results_root, ignore_errors=True)
+
+
+def test_training_cli_execute_writes_dynamic_collocation_resampling_history() -> None:
+    results_root = ROOT / ".stage1b_resample_pytest_run"
+    shutil.rmtree(results_root, ignore_errors=True)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--case",
+                "TH_A_PureAbsorption",
+                "--quality",
+                "smoke",
+                "--execute-training",
+                "--results-root",
+                str(results_root),
+                "--n-coll",
+                "32",
+                "--n-boundary",
+                "24",
+                "--adam-iters",
+                "3",
+                "--lbfgs-max-iter",
+                "0",
+                "--residual-chunk-size",
+                "16",
+                "--collocation-resample-interval",
+                "1",
+                "--validation-random-rays",
+                "0",
+                "--boundary-monitor-samples",
+                "24",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+        run_dir = results_root / "TH_A" / "smoke"
+        training_info = json.loads((run_dir / "training_info.json").read_text("utf-8"))
+        resampling = training_info["collocation_resampling"]
+        assert resampling["enabled"] is True
+        assert resampling["interval"] == 1
+        assert resampling["resample_count"] == 2
+        assert resampling["resamples"][0]["sobol_skip"] == 32
+        assert resampling["resamples"][1]["sobol_skip"] == 64
+        assert (run_dir / "collocation_resampling_history.json").exists()
+        assert training_info["adaptive_sampling"]["enabled"] is False
     finally:
         shutil.rmtree(results_root, ignore_errors=True)

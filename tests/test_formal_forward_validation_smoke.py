@@ -19,5 +19,9 @@ def test_same_ray_metrics_reports_expected_fields():
     assert summary["number_of_rays"] == 4
     assert summary["mean_abs_diff"] > 0.0
     assert summary["relative_l2"] is not None
+    assert summary["mean_relative_error"] is not None
+    assert summary["max_relative_error"] is not None
+    assert summary["relative_rmse"] is not None
+    assert summary["relative_error_valid_count"] == 3
     assert summary["negative_count"] == 1
     assert summary["count_above_1"] == 1

@@ -49,7 +49,7 @@ class RadTrans3D_ThermalSingleBandPhysics:
         sigma_s_lambda_default: float = 0.0,
         g_default: float = 0.0,
         wavelength_nm: float = 560.0,
-        temperature_default_k: float = 1200.0,
+        temperature_default_k: float = 1800.0,
         n_theta: int = 8,
         n_phi: int = 16,
         dev: torch.device | None = None,
@@ -129,6 +129,11 @@ class RadTrans3D_ThermalSingleBandPhysics:
         self._kappa_fn = kappa_fn
         self._sigma_s_fn = sigma_s_fn
         self._setup_quadrature()
+
+    @property
+    def has_scattering_term(self) -> bool:
+        """Return whether the RTE residual needs the angular scattering integral."""
+        return callable(self._sigma_s_fn) or abs(self.sigma_s_lambda_default) > 1.0e-12
 
     def _setup_quadrature(self) -> None:
         """Precompute discrete-ordinates quadrature points and weights."""
@@ -212,8 +217,8 @@ class RadTrans3D_ThermalSingleBandPhysics:
         """Return the temperature field ``T(x, y, z)`` in kelvin."""
         if callable(self._t_field_fn):
             return self._t_field_fn(x, y, z)
-        del y, z
-        return torch.ones_like(x) * self.temperature_default_k
+        r_sq = (x - 0.5) ** 2 + (y - 0.5) ** 2 + (z - 0.5) ** 2
+        return self.temperature_default_k - 600.0 * r_sq
 
     def kappa_lambda(
         self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
@@ -371,6 +376,7 @@ class RadTrans3D_ThermalSingleBandPhysics:
         theta: torch.Tensor,
         phi: torch.Tensor,
         model,
+        eval_chunk_size: int | None = None,
     ) -> torch.Tensor:
         """Compute the scattering integral with the retained Chapter 4 scaffold."""
         n_points = x.shape[0]
@@ -395,7 +401,12 @@ class RadTrans3D_ThermalSingleBandPhysics:
             dim=-1,
         )
 
-        max_batch = 50000
+        max_batch = int(
+            eval_chunk_size
+            if eval_chunk_size is not None
+            else getattr(self, "scattering_eval_chunk_size", 50000)
+        )
+        max_batch = max(1, max_batch)
         if inputs.shape[0] > max_batch:
             predictions = []
             for start in range(0, inputs.shape[0], max_batch):
@@ -427,12 +438,16 @@ class RadTrans3D_ThermalSingleBandPhysics:
         """
         del computing_error
 
-        x_f_train = x_f_train.requires_grad_(True)
-        x = x_f_train[:, 0]
-        y = x_f_train[:, 1]
-        z = x_f_train[:, 2]
-        theta = x_f_train[:, 3]
-        phi = x_f_train[:, 4]
+        base_inputs = x_f_train.detach()
+        xyz_inputs = base_inputs[:, :3].clone().requires_grad_(True)
+        angle_inputs = base_inputs[:, 3:5]
+        network_inputs = torch.cat([xyz_inputs, angle_inputs], dim=-1)
+
+        x = xyz_inputs[:, 0]
+        y = xyz_inputs[:, 1]
+        z = xyz_inputs[:, 2]
+        theta = angle_inputs[:, 0]
+        phi = angle_inputs[:, 1]
 
         sin_theta = torch.sin(theta)
         cos_theta = torch.cos(theta)
@@ -442,11 +457,11 @@ class RadTrans3D_ThermalSingleBandPhysics:
         eta = sin_theta * sin_phi
         mu = cos_theta
 
-        intensity = network(x_f_train).reshape(-1)
+        intensity = network(network_inputs).reshape(-1)
         grad_outputs = torch.ones_like(intensity)
         grad_intensity = torch.autograd.grad(
             intensity,
-            x_f_train,
+            xyz_inputs,
             grad_outputs=grad_outputs,
             create_graph=True,
             retain_graph=True,
@@ -458,13 +473,27 @@ class RadTrans3D_ThermalSingleBandPhysics:
             + mu * grad_intensity[:, 2]
         )
 
-        kappa_val = self.kappa_lambda(x, y, z)
-        sigma_val = self.sigma_s_lambda(x, y, z)
-        source_val = self.source_term_lambda(x, y, z)
-        scatter_val = self.compute_scattering_3d(x, y, z, theta, phi, network)
+        x_const = x.detach()
+        y_const = y.detach()
+        z_const = z.detach()
+        kappa_val = self.kappa_lambda(x_const, y_const, z_const)
+        source_val = self.source_term_lambda(x_const, y_const, z_const)
 
-        lhs = s_dot_grad + (kappa_val + sigma_val) * intensity
-        rhs = source_val + (sigma_val / (4.0 * pi)) * scatter_val
+        if self.has_scattering_term:
+            sigma_val = self.sigma_s_lambda(x_const, y_const, z_const)
+            scatter_val = self.compute_scattering_3d(
+                x_const,
+                y_const,
+                z_const,
+                theta.detach(),
+                phi.detach(),
+                network,
+            )
+            lhs = s_dot_grad + (kappa_val + sigma_val) * intensity
+            rhs = source_val + (sigma_val / (4.0 * pi)) * scatter_val
+        else:
+            lhs = s_dot_grad + kappa_val * intensity
+            rhs = source_val
         residual = lhs - rhs
         if not scaled_residual:
             return residual
@@ -504,6 +533,21 @@ class RadTrans3D_ThermalSingleBandPhysics:
         self, x_boundary: torch.Tensor, u_boundary: torch.Tensor, model
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply the Stage 1B.2 cold / vacuum incoming-boundary helper."""
+        s_dot_n, inflow_mask = self.boundary_inflow_mask_and_sdotn(x_boundary)
+        del s_dot_n
+        if inflow_mask.sum() == 0:
+            empty = torch.tensor([], dtype=torch.float32, device=self.dev)
+            return empty, empty
+
+        x_inflow = x_boundary[inflow_mask]
+        u_inflow = u_boundary[inflow_mask]
+        return model(x_inflow).reshape(-1), u_inflow.reshape(-1)
+
+    def boundary_inflow_mask_and_sdotn(
+        self,
+        x_boundary: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``s·n`` values and the cold-inflow mask for boundary samples."""
         x = x_boundary[:, 0]
         y = x_boundary[:, 1]
         z = x_boundary[:, 2]
@@ -523,25 +567,25 @@ class RadTrans3D_ThermalSingleBandPhysics:
             ],
             dim=-1,
         )
-        inflow_mask = torch.sum(normals * directions, dim=1) < 0.0
-
-        if inflow_mask.sum() == 0:
-            empty = torch.tensor([], dtype=torch.float32, device=self.dev)
-            return empty, empty
-
-        x_inflow = x_boundary[inflow_mask]
-        u_inflow = u_boundary[inflow_mask]
-        return model(x_inflow).reshape(-1), u_inflow.reshape(-1)
+        s_dot_n = torch.sum(normals * directions, dim=1)
+        inflow_mask = s_dot_n < 0.0
+        return s_dot_n, inflow_mask
 
     def generate_collocation_points(
-        self, n_collocation: int, sampling_seed: int = 0
+        self, n_collocation: int, sampling_seed: int = 0, sobol_skip: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Generate 50/50 uniform-plus-center collocation points."""
         n_uniform = n_collocation // 2
         n_center = n_collocation - n_uniform
+        sobol_skip = int(max(0, sobol_skip))
 
-        sampler_uniform = qmc.Sobol(d=5, scramble=False, seed=sampling_seed)
-        sampler_center = qmc.Sobol(d=5, scramble=False, seed=sampling_seed + 1)
+        # Unscrambled Sobol sequences ignore ``seed``; use fast_forward when
+        # dynamic resampling needs a genuinely different deterministic block.
+        sampler_uniform = qmc.Sobol(d=5, scramble=False)
+        sampler_center = qmc.Sobol(d=5, scramble=False)
+        if sobol_skip > 0:
+            sampler_uniform.fast_forward(sobol_skip)
+            sampler_center.fast_forward(sobol_skip)
         points_uniform = sampler_uniform.random(n_uniform)
         points_center = sampler_center.random(n_center)
 

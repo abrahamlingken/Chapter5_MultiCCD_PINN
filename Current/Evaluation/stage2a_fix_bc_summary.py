@@ -19,12 +19,14 @@ SCRIPT_PATH = Path(__file__).resolve()
 PROJECT_ROOT = SCRIPT_PATH.parents[2]
 
 try:
+    from Current.Training.formal_forward_helpers import DEFAULT_PRESETS  # noqa: E402
     from Current.Utils.io_formats import load_json, save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir, get_results_dir  # noqa: E402
 except ModuleNotFoundError:
     project_root_str = str(PROJECT_ROOT)
     if project_root_str not in sys.path:
         sys.path.insert(0, project_root_str)
+    from Current.Training.formal_forward_helpers import DEFAULT_PRESETS  # noqa: E402
     from Current.Utils.io_formats import load_json, save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir, get_results_dir  # noqa: E402
 
@@ -32,11 +34,6 @@ except ModuleNotFoundError:
 DEFAULT_CASE = "TH_A_PureAbsorption"
 DEFAULT_RUN_NAME = "fix_bc_v1_weighted"
 DEFAULT_BASELINE_RUN_NAME = "baseline_slightly_stronger"
-DEFAULT_PRESETS = [
-    "GI_LOW_INFO_4CAM_16x16",
-    "GI_MID_INFO_8CAM_24x24",
-    "GI_HIGH_INFO_12CAM_32x32",
-]
 REFERENCE_NAME = "REF_PURE_ABS_UNIT_CUBE_CONSTANT"
 DATASET_SCRIPT = PROJECT_ROOT / "Current" / "Evaluation" / "generate_ccd_synthetic_dataset.py"
 COMPARE_SCRIPT = PROJECT_ROOT / "Current" / "Evaluation" / "compare_pinn_vs_reference.py"
@@ -63,6 +60,11 @@ def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
 
 def _run(command: list[str]) -> None:
     subprocess.run(command, cwd=PROJECT_ROOT, check=True)
+
+
+def _looks_like_boundary_detector_preset(preset_name: str) -> bool:
+    name = str(preset_name).upper()
+    return "DET" in name or "BOUNDARY" in name
 
 
 def _default_dataset_dir(case_name: str, preset_name: str) -> Path:
@@ -100,8 +102,6 @@ def _generate_fixbc_dataset(
     command = [
         python_executable,
         str(DATASET_SCRIPT),
-        "--camera-preset",
-        preset_name,
         "--case",
         case_name,
         "--model-path",
@@ -115,6 +115,20 @@ def _generate_fixbc_dataset(
         "--outdir",
         str(outdir),
     ]
+    if _looks_like_boundary_detector_preset(preset_name):
+        command[2:2] = [
+            "--observation-backend",
+            "boundary_detector",
+            "--detector-preset",
+            preset_name,
+        ]
+    else:
+        command[2:2] = [
+            "--observation-backend",
+            "camera_pinhole",
+            "--camera-preset",
+            preset_name,
+        ]
     _run(command)
 
 

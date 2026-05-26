@@ -15,6 +15,11 @@ PROJECT_ROOT = SCRIPT_PATH.parents[2]
 
 try:
     from Current.Configs.camera_presets import get_camera_preset  # noqa: E402
+    from Current.Configs.detector_presets import (  # noqa: E402
+        DEFAULT_LOW_DETECTOR_PRESET,
+        DETECTOR_PRESETS,
+        get_detector_preset,
+    )
     from Current.Configs.output_stability_presets import (  # noqa: E402
         OUTPUT_STABILITY_STRATEGY_NAMES,
         get_output_stability_preset,
@@ -27,6 +32,10 @@ try:
     from Current.Observation.ccd_geometry import (  # noqa: E402
         CameraConfig,
         build_ccd_observation_set,
+    )
+    from Current.Observation.boundary_detector_geometry import (  # noqa: E402
+        BoundaryDetectorConfig,
+        build_boundary_detector_observation_set,
     )
     from Current.Observation.noise_models import add_multiplicative_gaussian_noise  # noqa: E402
     from Current.Observation.value_contracts import (  # noqa: E402
@@ -52,6 +61,11 @@ except ModuleNotFoundError:
     if project_root_str not in sys.path:
         sys.path.insert(0, project_root_str)
     from Current.Configs.camera_presets import get_camera_preset  # noqa: E402
+    from Current.Configs.detector_presets import (  # noqa: E402
+        DEFAULT_LOW_DETECTOR_PRESET,
+        DETECTOR_PRESETS,
+        get_detector_preset,
+    )
     from Current.Configs.output_stability_presets import (  # noqa: E402
         OUTPUT_STABILITY_STRATEGY_NAMES,
         get_output_stability_preset,
@@ -64,6 +78,10 @@ except ModuleNotFoundError:
     from Current.Observation.ccd_geometry import (  # noqa: E402
         CameraConfig,
         build_ccd_observation_set,
+    )
+    from Current.Observation.boundary_detector_geometry import (  # noqa: E402
+        BoundaryDetectorConfig,
+        build_boundary_detector_observation_set,
     )
     from Current.Observation.noise_models import add_multiplicative_gaussian_noise  # noqa: E402
     from Current.Observation.value_contracts import (  # noqa: E402
@@ -89,6 +107,7 @@ except ModuleNotFoundError:
 DEFAULT_MODEL_RUN = (
     PROJECT_ROOT / "Results" / "Chapter5_Forward_SlightlyStronger" / "TH_A" / "smoke"
 )
+SUPPORTED_OBSERVATION_BACKENDS = ("camera_pinhole", "boundary_detector")
 SUPPORTED_PRESETS = (
     "FP_LOW_INFO_4CAM_16x16",
     "FP_MID_INFO_8CAM_24x24",
@@ -98,6 +117,7 @@ SUPPORTED_PRESETS = (
     "GI_HIGH_INFO_12CAM_32x32",
     "GI_BRIDGE_PILOT_2CAM_8x8",
 )
+SUPPORTED_DETECTOR_PRESETS = tuple(sorted(DETECTOR_PRESETS))
 NOISE_KIND_NAME = "multiplicative_gaussian_scaled_by_2.576"
 OUTPUT_MODES = ("normalized_firstpass", "scientific_bridge_firstpass")
 SOURCE_ARRAY_CHOICES = ("auto", "raw", "contracted")
@@ -123,8 +143,33 @@ def _camera_configs_from_preset(preset) -> list[CameraConfig]:
     return cameras
 
 
+def _detector_configs_from_preset(preset) -> list[BoundaryDetectorConfig]:
+    detectors: list[BoundaryDetectorConfig] = []
+    for detector_id, (point, outward_normal) in enumerate(
+        zip(preset.detector_points, preset.outward_normals)
+    ):
+        detectors.append(
+            BoundaryDetectorConfig(
+                detector_id=detector_id,
+                point=tuple(point),
+                outward_normal=tuple(outward_normal),
+                directions_nx=int(preset.directions_nx),
+                directions_ny=int(preset.directions_ny),
+                fov_deg=float(preset.fov_deg),
+                notes=preset.notes,
+            )
+        )
+    return detectors
+
+
 def _network_properties(
-    hidden_layers: int, neurons: int, activation: str, batch_size: int
+    hidden_layers: int,
+    neurons: int,
+    activation: str,
+    batch_size: int,
+    output_transform: str = "identity",
+    output_softplus_beta: float = 4.0,
+    output_offset: float = 0.0,
 ) -> dict[str, object]:
     return {
         "hidden_layers": hidden_layers,
@@ -135,6 +180,9 @@ def _network_properties(
         "batch_size": batch_size,
         "epochs": 1,
         "activation": activation,
+        "output_transform": output_transform,
+        "output_softplus_beta": float(output_softplus_beta),
+        "output_offset": float(output_offset),
     }
 
 
@@ -189,6 +237,11 @@ def _build_model_from_state_dict(
             neurons=neurons,
             activation=activation,
             batch_size=max(1, batch_size),
+            output_transform=str(resolved_runtime.get("output_transform", "identity")),
+            output_softplus_beta=float(
+                resolved_runtime.get("output_softplus_beta", 4.0)
+            ),
+            output_offset=float(resolved_runtime.get("output_offset", 0.0)),
         ),
     )
     state_dict = (
@@ -366,7 +419,22 @@ def build_parser() -> argparse.ArgumentParser:
             "measurement-major ray table and the stronger trained Chapter 5 forward model."
         )
     )
+    parser.add_argument(
+        "--observation-backend",
+        choices=SUPPORTED_OBSERVATION_BACKENDS,
+        default="boundary_detector",
+        help=(
+            "Observation organization backend. The default mainline now uses "
+            "'boundary_detector' (MATLAB-inspired boundary detector points plus "
+            "multi-direction grids). 'camera_pinhole' remains available for "
+            "legacy external camera pixel-ray experiments."
+        ),
+    )
     parser.add_argument("--camera-preset", default="GI_LOW_INFO_4CAM_16x16")
+    parser.add_argument(
+        "--detector-preset",
+        default=DEFAULT_LOW_DETECTOR_PRESET,
+    )
     parser.add_argument("--case", default="TH_A_PureAbsorption")
     parser.add_argument("--model-path", default=str(DEFAULT_MODEL_RUN))
     parser.add_argument(
@@ -421,6 +489,15 @@ def build_parser() -> argparse.ArgumentParser:
             "rebuilding rays from the camera preset."
         ),
     )
+    parser.add_argument(
+        "--ray-table-only",
+        action="store_true",
+        help=(
+            "Generate only the observation ray_table and minimal metadata. "
+            "This is useful before independent exact-reference generation, "
+            "where no trained forward PINN checkpoint is needed."
+        ),
+    )
     parser.add_argument("--allow-firstpass-noise", action="store_true")
     parser.add_argument("--noise-level", type=float, default=0.01)
     parser.add_argument("--sigma-percent", type=float, default=None)
@@ -452,19 +529,74 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
         contract_mode = str(output_stability_strategy.contract_mode)
         source_intensity_array = str(output_stability_strategy.source_intensity_array)
 
-    preset = get_camera_preset(args.camera_preset)
-    case = get_thermal_case(args.case)
-
-    if preset.preset_name not in SUPPORTED_PRESETS:
-        supported = ", ".join(SUPPORTED_PRESETS)
-        raise NotImplementedError(
-            f"Restricted Stage 1 currently supports only these presets: {supported}"
+    observation_backend = str(
+        getattr(args, "observation_backend", "camera_pinhole")
+    )
+    if observation_backend == "camera_pinhole":
+        preset = get_camera_preset(args.camera_preset)
+        if preset.preset_name not in SUPPORTED_PRESETS:
+            supported = ", ".join(SUPPORTED_PRESETS)
+            raise NotImplementedError(
+                f"Restricted Stage 1 currently supports only these camera presets: {supported}"
+            )
+        preset_name = preset.preset_name
+        preset_dict = preset.to_dict()
+        stage_scope = preset.stage_scope
+        information_tier = preset.information_tier
+        geometry_family = preset.geometry_family
+        surface_coverage_policy = preset.surface_coverage_policy
+        wavelength_nm = float(preset.wavelength_nm)
+        resolution = [int(preset.resolution_nx), int(preset.resolution_ny)]
+        number_of_sensors = int(preset.n_cameras)
+        sensor_kind = "camera"
+        default_outdir = (
+            get_artifacts_dir() / "CCD_Synthetic" / args.case / preset_name
+            if output_mode == "normalized_firstpass"
+            else get_artifacts_dir()
+            / "CCD_Synthetic"
+            / args.case
+            / f"{preset_name}_scientific"
         )
-    if case.name != "TH_A_PureAbsorption":
-        raise NotImplementedError("Restricted Stage 1 currently supports TH_A_PureAbsorption only.")
-    if abs(case.sigma_s_default) > 1.0e-12:
-        raise NotImplementedError("Restricted Stage 1 only supports the pure-absorption case.")
-    if output_mode == "scientific_bridge_firstpass" and preset.preset_name != "GI_BRIDGE_PILOT_2CAM_8x8":
+    elif observation_backend == "boundary_detector":
+        preset = get_detector_preset(args.detector_preset)
+        if output_mode == "scientific_bridge_firstpass":
+            raise NotImplementedError(
+                "The scientific bridge pilot is not wired into boundary-detector mode."
+            )
+        preset_name = preset.preset_name
+        preset_dict = preset.to_dict()
+        stage_scope = preset.stage_scope
+        information_tier = preset.information_tier
+        geometry_family = preset.geometry_family
+        surface_coverage_policy = preset.detector_layout_note
+        wavelength_nm = float(preset.wavelength_nm)
+        resolution = [int(preset.directions_nx), int(preset.directions_ny)]
+        number_of_sensors = int(preset.n_detectors)
+        sensor_kind = "boundary_detector"
+        default_outdir = get_artifacts_dir() / "CCD_Synthetic" / args.case / preset_name
+    else:
+        raise ValueError(f"Unsupported observation backend: {observation_backend}")
+    case = get_thermal_case(args.case)
+    is_scattering_case = abs(float(case.sigma_s_default)) > 1.0e-12
+    if is_scattering_case and output_mode == "scientific_bridge_firstpass":
+        raise NotImplementedError(
+            "The scientific bridge first-pass export is pure-absorption-only; "
+            "use normalized_firstpass for scattering forward-PINN measurements."
+        )
+    if (
+        is_scattering_case
+        and not bool(getattr(args, "ray_table_only", False))
+        and str(getattr(args, "model_path", "")) == str(DEFAULT_MODEL_RUN)
+    ):
+        raise ValueError(
+            "Scattering dataset generation requires an explicit --model-path "
+            "pointing to a trained scattering forward PINN run or checkpoint."
+        )
+    if (
+        observation_backend == "camera_pinhole"
+        and output_mode == "scientific_bridge_firstpass"
+        and preset_name != "GI_BRIDGE_PILOT_2CAM_8x8"
+    ):
         raise NotImplementedError(
             "The scientific bridge pilot is restricted to GI_BRIDGE_PILOT_2CAM_8x8."
         )
@@ -472,15 +604,6 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
         raise NotImplementedError(
             "The scientific bridge pilot stays noise-free in Stage 1D.A."
         )
-
-    default_outdir = (
-        get_artifacts_dir() / "CCD_Synthetic" / case.name / preset.preset_name
-        if output_mode == "normalized_firstpass"
-        else get_artifacts_dir()
-        / "CCD_Synthetic"
-        / case.name
-        / f"{preset.preset_name}_scientific"
-    )
     outdir = Path(args.outdir) if args.outdir is not None else default_outdir
     outdir = ensure_dir(outdir)
 
@@ -502,10 +625,10 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
         loaded_preset_names = loaded_ray_table.get("preset_name")
         if loaded_preset_names is not None and loaded_preset_names.size > 0:
             loaded_preset_name = str(loaded_preset_names.reshape(-1)[0])
-            if loaded_preset_name and loaded_preset_name != preset.preset_name:
+            if loaded_preset_name and loaded_preset_name != preset_name:
                 raise ValueError(
                     f"Reused ray table preset '{loaded_preset_name}' does not match "
-                    f"requested preset '{preset.preset_name}'."
+                    f"requested preset '{preset_name}'."
                 )
         loaded_case_names = loaded_ray_table.get("case_name")
         if loaded_case_names is not None and loaded_case_names.size > 0:
@@ -517,12 +640,20 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
                 )
         observation = _build_observation_from_loaded_ray_table(loaded_ray_table)
     else:
-        observation = build_ccd_observation_set(
-            _camera_configs_from_preset(preset),
-            wavelength_nm=preset.wavelength_nm,
-            preset_name=preset.preset_name,
-            case_name=case.name,
-        )
+        if observation_backend == "camera_pinhole":
+            observation = build_ccd_observation_set(
+                _camera_configs_from_preset(preset),
+                wavelength_nm=wavelength_nm,
+                preset_name=preset_name,
+                case_name=case.name,
+            )
+        else:
+            observation = build_boundary_detector_observation_set(
+                _detector_configs_from_preset(preset),
+                wavelength_nm=wavelength_nm,
+                preset_name=preset_name,
+                case_name=case.name,
+            )
     ray_table_path = save_ray_table_npz(
         outdir / "ray_table.npz",
         required_fields=STAGE1C_OBSERVATION_FIELDS,
@@ -544,7 +675,80 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
         normal_y=observation["normal_y"],
         normal_z=observation["normal_z"],
         surface_id=observation["surface_id"],
+        detector_id=observation.get("detector_id", observation["camera_id"]),
+        direction_id=observation.get("direction_id", observation["pixel_id"]),
+        direction_u=observation.get(
+            "direction_u",
+            np.full(observation["ray_id"].shape, np.nan, dtype=np.float64),
+        ),
+        direction_v=observation.get(
+            "direction_v",
+            np.full(observation["ray_id"].shape, np.nan, dtype=np.float64),
+        ),
+        observation_mode=observation.get(
+            "observation_mode",
+            np.full(observation["ray_id"].shape, observation_backend, dtype="<U32"),
+        ),
     )
+
+    if bool(getattr(args, "ray_table_only", False)):
+        metadata = {
+            "dataset_kind": "boundary_detector_ray_table_only"
+            if observation_backend == "boundary_detector"
+            else "camera_pinhole_ray_table_only",
+            "observation_backend": observation_backend,
+            "observation_contract": (
+                "matrix-inspired organization, row-major observation contract"
+                if observation_backend == "camera_pinhole"
+                else "boundary detector points plus multi-direction sampling; one detector-direction pair per row"
+            ),
+            "dataset_dir": _path_relative_to_project(outdir),
+            "case_name": case.name,
+            "case_config": case.to_dict(),
+            "preset_name": preset_name,
+            "camera_preset": (preset_dict if observation_backend == "camera_pinhole" else None),
+            "detector_preset": (preset_dict if observation_backend == "boundary_detector" else None),
+            "stage_scope": stage_scope,
+            "information_tier": information_tier,
+            "geometry_family": geometry_family,
+            "surface_coverage_policy": surface_coverage_policy,
+            "wavelength_nm": wavelength_nm,
+            "number_of_rays": int(observation["query_coords"].shape[0]),
+            "number_of_cameras": (number_of_sensors if sensor_kind == "camera" else None),
+            "number_of_detectors": (number_of_sensors if sensor_kind == "boundary_detector" else None),
+            "sensor_kind": sensor_kind,
+            "resolution": resolution,
+            "ray_table_path": _path_relative_to_project(ray_table_path),
+            "notes": [
+                "Ray-table-only export: no forward PINN model was loaded and no intensity array was generated.",
+                (
+                    "For pure absorption, use Current.Evaluation.generate_forward_reference_dataset "
+                    "to build exact I_ref on this ray table."
+                    if not is_scattering_case
+                    else "For scattering, train/load a scattering forward PINN and rerun this script without --ray-table-only to export I_exa.npy synthetic measurements."
+                ),
+            ],
+        }
+        dataset_summary = {
+            "dataset_kind": metadata["dataset_kind"],
+            "observation_backend": metadata["observation_backend"],
+            "case_name": metadata["case_name"],
+            "preset_name": metadata["preset_name"],
+            "number_of_rays": metadata["number_of_rays"],
+            "number_of_cameras": metadata["number_of_cameras"],
+            "number_of_detectors": metadata["number_of_detectors"],
+            "sensor_kind": metadata["sensor_kind"],
+            "resolution": metadata["resolution"],
+            "ray_table_path": metadata["ray_table_path"],
+            "notes": metadata["notes"],
+        }
+        save_json(metadata, outdir / "metadata.json")
+        save_json(dataset_summary, outdir / "dataset_summary.json")
+        return {
+            "metadata": metadata,
+            "dataset_summary": dataset_summary,
+            "outdir": str(outdir),
+        }
 
     model_path_arg = Path(args.model_path)
     model_artifact_path, artifact_role = _resolve_model_artifact(
@@ -684,7 +888,7 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
                 f"Unsupported output stability active array role: {output_stability_strategy.active_array_role}"
             )
     if output_mode == "scientific_bridge_firstpass":
-        bridge_scale = _scientific_bridge_scale(case, preset.wavelength_nm)
+        bridge_scale = _scientific_bridge_scale(case, wavelength_nm)
         np.save(scientific_bridge_source_path, normalized_source_array)
         active_array = np.asarray(normalized_source_array, dtype=np.float64) * float(bridge_scale)
         active_array_name = "scientific_bridge"
@@ -758,14 +962,22 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
     notes = [
         "Restricted Stage 1D.A dataset generated from the stronger-than-smoke forward artifact.",
         "Raw normalized outputs are preserved explicitly; bounded processing never silently overwrites them.",
-        "The observation set is row-major and matrix-inspired; it is not an explicit doctoral RDF/A matrix reconstruction.",
+        (
+            "The observation set is row-major and matrix-inspired."
+            if observation_backend == "camera_pinhole"
+            else "The observation set follows a detector-point plus multi-direction grid organization and is intended for a doctoral-style response-matrix route."
+        ),
     ]
     if output_stability_strategy is not None:
         notes.append(
             f"Stage 1E output stability strategy: {output_stability_strategy.strategy_name}."
         )
-    if preset.geometry_family.startswith("gi_"):
+    if geometry_family.startswith("gi_"):
         notes.append("This preset belongs to a geometry-isolated family or bridge pilot.")
+    elif observation_backend == "boundary_detector":
+        notes.append(
+            "This preset adapts the MATLAB detector-point logic and the thesis-facing 12-CCD parameter intent into a first 3D boundary-detector scaffold."
+        )
     else:
         notes.append("This preset belongs to the original Stage 1C.B mixed-geometry family.")
     if noise_applied:
@@ -802,7 +1014,12 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
             if output_stability_strategy is not None
             else None
         ),
-        "observation_contract": "matrix-inspired organization, row-major observation contract",
+        "observation_backend": observation_backend,
+        "observation_contract": (
+            "matrix-inspired organization, row-major observation contract"
+            if observation_backend == "camera_pinhole"
+            else "boundary detector points plus multi-direction sampling; one detector-direction pair per row"
+        ),
         "dataset_dir": _path_relative_to_project(outdir),
         "source_model_artifact": _path_relative_to_project(model_artifact_path),
         "source_model_artifact_type": model_artifact_type,
@@ -811,21 +1028,24 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
         "source_model_artifact_local_abs": str(model_artifact_path.resolve()),
         "case_name": case.name,
         "case_config": case.to_dict(),
-        "preset_name": preset.preset_name,
-        "camera_preset": preset.to_dict(),
-        "stage_scope": preset.stage_scope,
-        "information_tier": preset.information_tier,
-        "geometry_family": preset.geometry_family,
-        "surface_coverage_policy": preset.surface_coverage_policy,
-        "wavelength_nm": float(preset.wavelength_nm),
+        "preset_name": preset_name,
+        "camera_preset": (preset_dict if observation_backend == "camera_pinhole" else None),
+        "detector_preset": (preset_dict if observation_backend == "boundary_detector" else None),
+        "stage_scope": stage_scope,
+        "information_tier": information_tier,
+        "geometry_family": geometry_family,
+        "surface_coverage_policy": surface_coverage_policy,
+        "wavelength_nm": wavelength_nm,
         "radiance_mode": (
             "scientific_bridge_firstpass"
             if output_mode == "scientific_bridge_firstpass"
             else "normalized"
         ),
         "number_of_rays": int(observation["query_coords"].shape[0]),
-        "number_of_cameras": int(preset.n_cameras),
-        "resolution": [int(preset.resolution_nx), int(preset.resolution_ny)],
+        "number_of_cameras": (number_of_sensors if sensor_kind == "camera" else None),
+        "number_of_detectors": (number_of_sensors if sensor_kind == "boundary_detector" else None),
+        "sensor_kind": sensor_kind,
+        "resolution": resolution,
         "reused_existing_ray_table": bool(reused_existing_ray_table),
         "source_ray_table_for_reuse": (
             _path_relative_to_project(source_ray_table_for_reuse)
@@ -944,6 +1164,7 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
         "source_model_artifact_type": metadata["source_model_artifact_type"],
         "source_model_artifact_role": metadata["source_model_artifact_role"],
         "output_stability_strategy": metadata["output_stability_strategy"],
+        "observation_backend": metadata["observation_backend"],
         "case_name": metadata["case_name"],
         "preset_name": metadata["preset_name"],
         "stage_scope": metadata["stage_scope"],
@@ -954,6 +1175,8 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, object]:
         "radiance_mode": metadata["radiance_mode"],
         "number_of_rays": metadata["number_of_rays"],
         "number_of_cameras": metadata["number_of_cameras"],
+        "number_of_detectors": metadata["number_of_detectors"],
+        "sensor_kind": metadata["sensor_kind"],
         "resolution": metadata["resolution"],
         "reused_existing_ray_table": metadata["reused_existing_ray_table"],
         "source_ray_table_for_reuse": metadata["source_ray_table_for_reuse"],

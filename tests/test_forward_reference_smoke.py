@@ -66,7 +66,9 @@ def test_generate_forward_reference_dataset_writes_outputs() -> None:
                 SimpleNamespace(
                     reference_name=reference_name,
                     case="TH_A_PureAbsorption",
+                    observation_backend="camera_pinhole",
                     camera_preset="GI_LOW_INFO_4CAM_16x16",
+                    detector_preset="GI_LOW_INFO_4DET_20x20_FOV120",
                     source_dataset_dir=None,
                     ray_table_path=str(ray_table_path),
                     radiance_mode="normalized",
@@ -85,5 +87,8 @@ def test_generate_forward_reference_dataset_writes_outputs() -> None:
             assert metadata["direction_source"] == "dir_xyz"
             assert metadata["direction_consistency"]["direction_consistency_passed"] is True
             assert metadata["path_length_path"].endswith("path_length.npy")
+            assert metadata["temperature_max_k"] > metadata["temperature_min_k"]
+            assert metadata["reference_radiance_max"] >= metadata["reference_radiance_min"]
+            assert metadata["source_term_mean"] > 0.0
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
