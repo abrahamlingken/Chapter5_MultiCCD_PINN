@@ -45,6 +45,41 @@ def test_blackbody_radiance_lambda_is_monotonic() -> None:
     assert bool(torch.all(radiance[1:] > radiance[:-1]))
 
 
+def test_default_temperature_field_matches_single_peak_parabolic_profile() -> None:
+    physics = RadTrans3D_ThermalSingleBandPhysics(
+        wavelength_nm=560.0,
+        temperature_default_k=1800.0,
+        n_theta=4,
+        n_phi=8,
+        dev=torch.device("cpu"),
+    )
+    x = torch.tensor([0.5, 0.0], dtype=torch.float32)
+    y = torch.tensor([0.5, 0.0], dtype=torch.float32)
+    z = torch.tensor([0.5, 0.0], dtype=torch.float32)
+    temperature = physics.T_field(x, y, z)
+    assert temperature[0].item() == pytest.approx(1800.0, rel=1.0e-6)
+    assert temperature[1].item() == pytest.approx(1350.0, rel=1.0e-6)
+
+
+def test_collocation_sobol_skip_changes_deterministic_block() -> None:
+    physics = RadTrans3D_ThermalSingleBandPhysics(
+        wavelength_nm=560.0,
+        temperature_default_k=1800.0,
+        n_theta=4,
+        n_phi=8,
+        dev=torch.device("cpu"),
+    )
+    base, _ = physics.generate_collocation_points(32, sampling_seed=42)
+    same_seed, _ = physics.generate_collocation_points(32, sampling_seed=8210)
+    shifted, _ = physics.generate_collocation_points(
+        32, sampling_seed=42, sobol_skip=32
+    )
+
+    assert torch.equal(base, same_seed)
+    assert not torch.equal(base, shifted)
+    assert torch.max(torch.abs(base - shifted)).item() > 0.0
+
+
 def test_scientific_and_normalized_radiance_modes_are_callable() -> None:
     physics = RadTrans3D_ThermalSingleBandPhysics(
         wavelength_nm=560.0,
@@ -78,6 +113,33 @@ def test_compute_res_thermal_small_batch_returns_finite_values() -> None:
         kappa_lambda_default=1.5,
         sigma_s_lambda_default=0.2,
         g_default=0.0,
+        wavelength_nm=560.0,
+        temperature_default_k=1200.0,
+        n_theta=4,
+        n_phi=8,
+        dev=torch.device("cpu"),
+    )
+    model = AffineModel()
+    coords = torch.tensor(
+        [
+            [0.25, 0.25, 0.25, 0.50, 0.20],
+            [0.75, 0.30, 0.40, 1.10, 2.40],
+        ],
+        dtype=torch.float32,
+    )
+    residual = physics.compute_res_thermal(model, coords)
+    assert residual.shape == (2,)
+    assert torch.isfinite(residual).all()
+
+
+def test_pure_absorption_residual_skips_scattering_integral() -> None:
+    class NoScatteringPhysics(RadTrans3D_ThermalSingleBandPhysics):
+        def compute_scattering_3d(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("Pure absorption residual should not evaluate scattering.")
+
+    physics = NoScatteringPhysics(
+        kappa_lambda_default=1.5,
+        sigma_s_lambda_default=0.0,
         wavelength_nm=560.0,
         temperature_default_k=1200.0,
         n_theta=4,

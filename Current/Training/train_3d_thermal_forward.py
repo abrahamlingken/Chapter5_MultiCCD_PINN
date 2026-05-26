@@ -24,10 +24,13 @@ import math
 import random
 import sys
 import time
+from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.stats import qmc
 
 SCRIPT_PATH = Path(__file__).resolve()
 PROJECT_ROOT = SCRIPT_PATH.parents[2]
@@ -59,6 +62,10 @@ try:
         load_reference_validation_suite,
         sample_surface_sdotn_balanced_boundary_batch,
     )
+    from Current.Training.adaptive_forward_sampling import (  # noqa: E402
+        refresh_collocation_with_residual_adaptive_points,
+    )
+    from Current.Utils.error_metrics import relative_error_statistics  # noqa: E402
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir, get_results_dir  # noqa: E402
@@ -92,6 +99,10 @@ except ModuleNotFoundError:
         load_reference_validation_suite,
         sample_surface_sdotn_balanced_boundary_batch,
     )
+    from Current.Training.adaptive_forward_sampling import (  # noqa: E402
+        refresh_collocation_with_residual_adaptive_points,
+    )
+    from Current.Utils.error_metrics import relative_error_statistics  # noqa: E402
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir, get_results_dir  # noqa: E402
@@ -112,8 +123,38 @@ def _set_global_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _configure_torch_backend(matmul_precision: str | None) -> dict[str, object]:
+    """Apply optional CUDA matmul settings and return a reproducibility record."""
+    requested_precision = None if matmul_precision in {None, ""} else str(matmul_precision)
+    if requested_precision is not None:
+        torch.set_float32_matmul_precision(requested_precision)
+        if torch.cuda.is_available() and requested_precision in {"high", "medium"}:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+    return {
+        "requested_matmul_precision": requested_precision,
+        "active_matmul_precision": torch.get_float32_matmul_precision(),
+        "cuda_matmul_allow_tf32": (
+            bool(torch.backends.cuda.matmul.allow_tf32)
+            if torch.cuda.is_available()
+            else None
+        ),
+        "cudnn_allow_tf32": (
+            bool(torch.backends.cudnn.allow_tf32)
+            if torch.cuda.is_available()
+            else None
+        ),
+    }
+
+
 def _network_properties(
-    hidden_layers: int, neurons: int, activation: str, batch_size: int
+    hidden_layers: int,
+    neurons: int,
+    activation: str,
+    batch_size: int,
+    output_transform: str = "identity",
+    output_softplus_beta: float = 4.0,
+    output_offset: float = 0.0,
 ) -> dict[str, object]:
     """Return the legacy-compatible network configuration structure."""
     return {
@@ -125,6 +166,9 @@ def _network_properties(
         "batch_size": batch_size,
         "epochs": 1,
         "activation": activation,
+        "output_transform": output_transform,
+        "output_softplus_beta": float(output_softplus_beta),
+        "output_offset": float(output_offset),
     }
 
 
@@ -155,6 +199,11 @@ def _loss_scaling_controls(
         "lambda_bc_lbfgs": residual_weighting.get("lambda_bc_lbfgs"),
         "lambda_bound_adam": residual_weighting.get("lambda_bound_adam"),
         "lambda_bound_lbfgs": residual_weighting.get("lambda_bound_lbfgs"),
+        "bc_weight_mode": residual_weighting.get("bc_weight_mode", "uniform"),
+        "bc_near_tangent_threshold": residual_weighting.get(
+            "bc_near_tangent_threshold"
+        ),
+        "bc_near_tangent_factor": residual_weighting.get("bc_near_tangent_factor"),
         "radiance_scale_mode": residual_weighting["radiance_scale_mode"],
         "source_scale_mode": residual_weighting["source_scale_mode"],
         "residual_scale_mode": residual_weighting["residual_scale_mode"],
@@ -162,6 +211,22 @@ def _loss_scaling_controls(
         "explicit_radiance_scale": residual_weighting["explicit_radiance_scale"],
         "explicit_source_scale": residual_weighting["explicit_source_scale"],
         "explicit_residual_scale": residual_weighting["explicit_residual_scale"],
+        "quadrature_weight_mode": residual_weighting.get(
+            "quadrature_weight_mode",
+            "sample_mean",
+        ),
+        "quadrature_use_solid_angle_measure": residual_weighting.get(
+            "quadrature_use_solid_angle_measure",
+            False,
+        ),
+        "quadrature_center_density_correction": residual_weighting.get(
+            "quadrature_center_density_correction",
+            False,
+        ),
+        "boundedness_penalty_mode": residual_weighting.get(
+            "boundedness_penalty_mode",
+            "negative_and_above_one",
+        ),
     }
 
 
@@ -187,6 +252,29 @@ def _resolve_runtime_config(
         residual_weighting["lambda_bound_adam"] = float(args.lambda_bound_adam)
     if getattr(args, "lambda_bound_lbfgs", None) is not None:
         residual_weighting["lambda_bound_lbfgs"] = float(args.lambda_bound_lbfgs)
+    if getattr(args, "boundedness_penalty_mode", None) is not None:
+        residual_weighting["boundedness_penalty_mode"] = str(
+            args.boundedness_penalty_mode
+        )
+    if getattr(args, "quadrature_weight_mode", None) is not None:
+        residual_weighting["quadrature_weight_mode"] = str(args.quadrature_weight_mode)
+    if bool(getattr(args, "quadrature_solid_angle", False)):
+        residual_weighting["quadrature_use_solid_angle_measure"] = True
+    if bool(getattr(args, "disable_quadrature_solid_angle", False)):
+        residual_weighting["quadrature_use_solid_angle_measure"] = False
+    if bool(getattr(args, "quadrature_center_density_correction", False)):
+        residual_weighting["quadrature_center_density_correction"] = True
+    if bool(getattr(args, "disable_quadrature_center_density_correction", False)):
+        residual_weighting["quadrature_center_density_correction"] = False
+
+    second_stage_enabled = bool(
+        getattr(quality_preset, "second_stage_enabled", False)
+    )
+    if bool(getattr(args, "enable_second_stage", False)):
+        second_stage_enabled = True
+    if bool(getattr(args, "disable_second_stage", False)):
+        second_stage_enabled = False
+
     runtime = {
         "quality": quality_preset.name,
         "case": case_config.name,
@@ -196,9 +284,83 @@ def _resolve_runtime_config(
             if getattr(args, "run_name", None) in {None, ""}
             else str(args.run_name)
         ),
-        "hidden_layers": quality_preset.hidden_layers,
-        "neurons": quality_preset.neurons,
+        "hidden_layers": _resolved_value(
+            getattr(args, "hidden_layers", None), quality_preset.hidden_layers
+        ),
+        "neurons": _resolved_value(getattr(args, "neurons", None), quality_preset.neurons),
         "activation": quality_preset.activation,
+        "output_transform": str(
+            _resolved_value(
+                getattr(args, "output_transform", None),
+                quality_preset.output_transform,
+            )
+        ),
+        "output_softplus_beta": float(
+            _resolved_value(
+                getattr(args, "output_softplus_beta", None),
+                quality_preset.output_softplus_beta,
+            )
+        ),
+        "output_offset": float(
+            _resolved_value(
+                getattr(args, "output_offset", None),
+                quality_preset.output_offset,
+            )
+        ),
+        "second_stage_enabled": bool(second_stage_enabled),
+        "second_stage_output_transform": str(
+            _resolved_value(
+                getattr(args, "second_stage_output_transform", None),
+                getattr(quality_preset, "second_stage_output_transform", "softplus"),
+            )
+        ),
+        "second_stage_output_softplus_beta": float(
+            _resolved_value(
+                getattr(args, "second_stage_output_softplus_beta", None),
+                getattr(
+                    quality_preset,
+                    "second_stage_output_softplus_beta",
+                    quality_preset.output_softplus_beta,
+                ),
+            )
+        ),
+        "second_stage_output_offset": float(
+            _resolved_value(
+                getattr(args, "second_stage_output_offset", None),
+                getattr(
+                    quality_preset,
+                    "second_stage_output_offset",
+                    quality_preset.output_offset,
+                ),
+            )
+        ),
+        "second_stage_adam_iters": int(
+            _resolved_value(
+                getattr(args, "second_stage_adam_iters", None),
+                getattr(quality_preset, "second_stage_adam_iters", 0),
+            )
+        ),
+        "second_stage_adam_lr": _resolved_value(
+            getattr(args, "second_stage_adam_lr", None),
+            getattr(quality_preset, "second_stage_adam_lr", None),
+        ),
+        "second_stage_lbfgs_max_iter": int(
+            _resolved_value(
+                getattr(args, "second_stage_lbfgs_max_iter", None),
+                getattr(quality_preset, "second_stage_lbfgs_max_iter", 0),
+            )
+        ),
+        "second_stage_lbfgs_lr": _resolved_value(
+            getattr(args, "second_stage_lbfgs_lr", None),
+            getattr(quality_preset, "second_stage_lbfgs_lr", None),
+        ),
+        "second_stage_boundedness_penalty_mode": _resolved_value(
+            getattr(args, "second_stage_boundedness_penalty_mode", None),
+            getattr(quality_preset, "second_stage_boundedness_penalty_mode", None),
+        ),
+        "second_stage_notes": list(
+            getattr(quality_preset, "second_stage_notes", ())
+        ),
         "n_theta": quality_preset.n_theta,
         "n_phi": quality_preset.n_phi,
         "n_coll": _resolved_value(args.n_coll, quality_preset.n_coll),
@@ -209,6 +371,24 @@ def _resolve_runtime_config(
         ),
         "adam_iters": _resolved_value(args.adam_iters, optimizer.adam_iters),
         "adam_lr": _resolved_value(args.adam_lr, optimizer.adam_lr),
+        "adam_early_stop_patience": int(
+            _resolved_value(
+                getattr(args, "adam_early_stop_patience", None),
+                optimizer.adam_early_stop_patience,
+            )
+        ),
+        "adam_early_stop_warmup": int(
+            _resolved_value(
+                getattr(args, "adam_early_stop_warmup", None),
+                optimizer.adam_early_stop_warmup,
+            )
+        ),
+        "adam_early_stop_min_delta": float(
+            _resolved_value(
+                getattr(args, "adam_early_stop_min_delta", None),
+                optimizer.adam_early_stop_min_delta,
+            )
+        ),
         "lbfgs_max_iter": _resolved_value(
             args.lbfgs_max_iter, optimizer.lbfgs_max_iter
         ),
@@ -216,6 +396,21 @@ def _resolve_runtime_config(
         "lbfgs_history_size": optimizer.lbfgs_history_size,
         "lbfgs_tolerance_grad": optimizer.lbfgs_tolerance_grad,
         "lbfgs_tolerance_change": optimizer.lbfgs_tolerance_change,
+        "lbfgs_boundary_relax_monitor_interval": int(
+            getattr(optimizer, "lbfgs_boundary_relax_monitor_interval", 0)
+        ),
+        "lbfgs_boundary_relax_min_iter": int(
+            getattr(optimizer, "lbfgs_boundary_relax_min_iter", 0)
+        ),
+        "lbfgs_boundary_relax_rmse_threshold": getattr(
+            optimizer, "lbfgs_boundary_relax_rmse_threshold", None
+        ),
+        "lbfgs_boundary_relax_q95_threshold": getattr(
+            optimizer, "lbfgs_boundary_relax_q95_threshold", None
+        ),
+        "lbfgs_boundary_relax_lambda_bc": getattr(
+            optimizer, "lbfgs_boundary_relax_lambda_bc", None
+        ),
         "residual_chunk_size": _resolved_value(
             args.residual_chunk_size, optimizer.residual_chunk_size
         ),
@@ -224,6 +419,28 @@ def _resolve_runtime_config(
         "residual_weighting": residual_weighting,
         "loss_scaling_controls": _loss_scaling_controls(residual_weighting),
         "sampling_strategy": quality_preset.sampling_strategy,
+        "collocation_sampling_mode": quality_preset.collocation_sampling_mode,
+        "collocation_center_fraction": float(
+            quality_preset.collocation_center_fraction
+        ),
+        "collocation_boundary_shell_fraction": float(
+            quality_preset.collocation_boundary_shell_fraction
+        ),
+        "collocation_boundary_shell_thickness": float(
+            quality_preset.collocation_boundary_shell_thickness
+        ),
+        "collocation_resample_interval": int(
+            _resolved_value(
+                getattr(args, "collocation_resample_interval", None),
+                0,
+            )
+        ),
+        "collocation_resample_warmup_steps": int(
+            _resolved_value(
+                getattr(args, "collocation_resample_warmup_steps", None),
+                0,
+            )
+        ),
         "boundary_sampling_mode": quality_preset.boundary_sampling_mode,
         "boundary_sampling_oversample_factor": int(
             quality_preset.boundary_sampling_oversample_factor
@@ -236,6 +453,7 @@ def _resolve_runtime_config(
                 quality_preset.validation_random_rays,
             )
         ),
+        "monitor_interval_adam": int(quality_preset.monitor_interval_adam),
         "checkpoint_selection_mode": quality_preset.checkpoint_selection_mode,
         "output_layout": (
             str(args.output_layout)
@@ -248,8 +466,48 @@ def _resolve_runtime_config(
         "optimizer_notes": list(optimizer.notes),
         "run_mode": "execute_training" if args.execute_training else "dry_run",
         "execute_training": bool(args.execute_training),
+        "torch_backend": dict(getattr(args, "torch_backend_config", {})),
         "run_tag": None if getattr(args, "run_tag", None) in {None, ""} else str(args.run_tag),
         "save_stage_checkpoints": bool(getattr(args, "save_stage_checkpoints", False)),
+        "adaptive_sampling_enabled": bool(
+            quality_preset.adaptive_sampling_enabled
+        ) and not bool(getattr(args, "disable_adaptive_sampling", False)),
+        "adaptive_warmup_steps": int(
+            _resolved_value(
+                getattr(args, "adaptive_warmup_steps", None),
+                quality_preset.adaptive_warmup_steps,
+            )
+        ),
+        "adaptive_refresh_interval": int(
+            _resolved_value(
+                getattr(args, "adaptive_refresh_interval", None),
+                quality_preset.adaptive_refresh_interval,
+            )
+        ),
+        "adaptive_candidate_count": int(
+            _resolved_value(
+                getattr(args, "adaptive_candidate_count", None),
+                quality_preset.adaptive_candidate_count,
+            )
+        ),
+        "adaptive_fraction": float(
+            _resolved_value(
+                getattr(args, "adaptive_fraction", None),
+                quality_preset.adaptive_fraction,
+            )
+        ),
+        "adaptive_topk_fraction": float(
+            _resolved_value(
+                getattr(args, "adaptive_topk_fraction", None),
+                quality_preset.adaptive_topk_fraction,
+            )
+        ),
+        "adaptive_score_chunk_size": int(
+            _resolved_value(
+                getattr(args, "adaptive_score_chunk_size", None),
+                quality_preset.adaptive_score_chunk_size,
+            )
+        ),
     }
     return runtime
 
@@ -264,6 +522,75 @@ def _save_state_dict(model: torch.nn.Module, path: Path) -> Path:
     """Save a state_dict artifact alongside the full-model checkpoint."""
     torch.save(model.state_dict(), path)
     return path
+
+
+def _set_model_output_transform(
+    model: torch.nn.Module,
+    *,
+    output_transform: str,
+    output_softplus_beta: float,
+    output_offset: float,
+) -> dict[str, object]:
+    """Switch the legacy PINN output transform in-place for stage-two correction."""
+    before = {
+        "output_transform": str(getattr(model, "output_transform", "identity")),
+        "output_softplus_beta": float(
+            getattr(model, "output_softplus_beta", 4.0)
+        ),
+        "output_offset": float(getattr(model, "output_offset", 0.0)),
+    }
+    model.output_transform = str(output_transform).lower()
+    model.output_softplus_beta = float(output_softplus_beta)
+    model.output_offset = float(output_offset)
+    after = {
+        "output_transform": str(getattr(model, "output_transform", "identity")),
+        "output_softplus_beta": float(
+            getattr(model, "output_softplus_beta", 4.0)
+        ),
+        "output_offset": float(getattr(model, "output_offset", 0.0)),
+    }
+    return {"before": before, "after": after}
+
+
+def _build_second_stage_runtime(runtime: dict[str, object]) -> dict[str, object]:
+    """Create a runtime clone for the optional output-constraint correction stage."""
+    second_stage_runtime = deepcopy(runtime)
+    second_stage_runtime["output_transform"] = str(
+        runtime["second_stage_output_transform"]
+    )
+    second_stage_runtime["output_softplus_beta"] = float(
+        runtime["second_stage_output_softplus_beta"]
+    )
+    second_stage_runtime["output_offset"] = float(
+        runtime["second_stage_output_offset"]
+    )
+    second_stage_runtime["adam_iters"] = int(runtime["second_stage_adam_iters"])
+    second_stage_runtime["adam_lr"] = float(
+        runtime["adam_lr"]
+        if runtime.get("second_stage_adam_lr") is None
+        else runtime["second_stage_adam_lr"]
+    )
+    second_stage_runtime["lbfgs_max_iter"] = int(
+        runtime["second_stage_lbfgs_max_iter"]
+    )
+    second_stage_runtime["lbfgs_lr"] = float(
+        runtime["lbfgs_lr"]
+        if runtime.get("second_stage_lbfgs_lr") is None
+        else runtime["second_stage_lbfgs_lr"]
+    )
+    second_stage_runtime["adaptive_sampling_enabled"] = False
+    second_stage_runtime["collocation_resample_interval"] = 0
+    second_stage_runtime["collocation_resample_warmup_steps"] = 0
+
+    residual_weighting = deepcopy(runtime["residual_weighting"])
+    penalty_mode = runtime.get("second_stage_boundedness_penalty_mode")
+    if penalty_mode not in {None, ""}:
+        residual_weighting["boundedness_penalty_mode"] = str(penalty_mode)
+    second_stage_runtime["residual_weighting"] = residual_weighting
+    second_stage_runtime["loss_scaling_controls"] = _loss_scaling_controls(
+        residual_weighting
+    )
+    return second_stage_runtime
 
 
 def _summary_stats(values: np.ndarray) -> dict[str, float]:
@@ -327,6 +654,199 @@ def _surface_names_from_points(points_xyz: np.ndarray) -> np.ndarray:
     return np.asarray(names, dtype=object)
 
 
+def _generate_training_collocation_batch(
+    *,
+    physics: RadTrans3D_ThermalSingleBandPhysics,
+    runtime: dict[str, object],
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
+    """Build collocation points and a reproducible sampling audit summary."""
+    n_coll = int(runtime["n_coll"])
+    seed = int(runtime["seed"])
+    mode = str(runtime.get("collocation_sampling_mode", "uniform_center"))
+    center_fraction = float(runtime.get("collocation_center_fraction", 0.5))
+    shell_fraction = float(runtime.get("collocation_boundary_shell_fraction", 0.0))
+    shell_thickness = float(runtime.get("collocation_boundary_shell_thickness", 0.10))
+    sobol_skip = int(runtime.get("collocation_sobol_skip", 0))
+
+    if mode == "uniform_center":
+        x_coll, y_coll = physics.generate_collocation_points(
+            n_coll, sampling_seed=seed, sobol_skip=sobol_skip
+        )
+        summary = {
+            "sampling_mode": "uniform_center",
+            "seed": seed,
+            "sobol_skip": sobol_skip,
+            "n_collocation": n_coll,
+            "uniform_count": int(n_coll // 2),
+            "center_count": int(n_coll - (n_coll // 2)),
+            "boundary_shell_count": 0,
+            "boundary_shell_fraction": 0.0,
+            "boundary_shell_thickness": 0.0,
+            "shell_face_counts": {},
+        }
+        return x_coll, y_coll, summary
+
+    if mode == "uniform_sobol":
+        center_fraction = 0.0
+        shell_fraction = 0.0
+    elif mode == "uniform_center_mixed":
+        shell_fraction = 0.0
+    elif mode != "uniform_center_boundary_shell":
+        raise ValueError(
+            "Unknown collocation_sampling_mode="
+            f"{mode!r}. Expected one of uniform_center, uniform_sobol, "
+            "uniform_center_mixed, uniform_center_boundary_shell."
+        )
+
+    if not 0.0 <= center_fraction <= 1.0:
+        raise ValueError("collocation_center_fraction must lie in [0, 1].")
+    if not 0.0 <= shell_fraction <= 1.0:
+        raise ValueError("collocation_boundary_shell_fraction must lie in [0, 1].")
+    if center_fraction + shell_fraction >= 1.0:
+        raise ValueError(
+            "collocation_center_fraction + collocation_boundary_shell_fraction must stay below 1."
+        )
+    if not 0.0 < shell_thickness < 0.5:
+        raise ValueError("collocation_boundary_shell_thickness must lie in (0, 0.5).")
+
+    center_count = int(round(n_coll * center_fraction))
+    shell_count = int(round(n_coll * shell_fraction))
+    uniform_count = int(n_coll - center_count - shell_count)
+    if uniform_count < 0:
+        raise ValueError("Resolved uniform collocation count became negative.")
+
+    tensors: list[torch.Tensor] = []
+    if uniform_count > 0:
+        sampler_uniform = qmc.Sobol(d=5, scramble=False)
+        uniform_skip = seed + sobol_skip
+        if uniform_skip > 0:
+            sampler_uniform.fast_forward(uniform_skip)
+        points_uniform = sampler_uniform.random(n=uniform_count)
+        xyz_uniform = points_uniform[:, :3]
+        theta_uniform = np.pi * points_uniform[:, 3]
+        phi_uniform = 2.0 * np.pi * points_uniform[:, 4]
+        coords_uniform = np.stack(
+            [
+                xyz_uniform[:, 0],
+                xyz_uniform[:, 1],
+                xyz_uniform[:, 2],
+                theta_uniform,
+                phi_uniform,
+            ],
+            axis=1,
+        )
+        tensors.append(
+            torch.tensor(coords_uniform, dtype=torch.float32, device=physics.dev)
+        )
+
+    if center_count > 0:
+        sampler_center = qmc.Sobol(d=5, scramble=False)
+        center_skip = seed + 1 + sobol_skip
+        if center_skip > 0:
+            sampler_center.fast_forward(center_skip)
+        points_center = sampler_center.random(n=center_count)
+        xyz_center = 0.3 + 0.4 * points_center[:, :3]
+        theta_center = np.pi * points_center[:, 3]
+        phi_center = 2.0 * np.pi * points_center[:, 4]
+        coords_center = np.stack(
+            [
+                xyz_center[:, 0],
+                xyz_center[:, 1],
+                xyz_center[:, 2],
+                theta_center,
+                phi_center,
+            ],
+            axis=1,
+        )
+        tensors.append(
+            torch.tensor(coords_center, dtype=torch.float32, device=physics.dev)
+        )
+
+    shell_face_counts = {
+        "x_minus": 0,
+        "x_plus": 0,
+        "y_minus": 0,
+        "y_plus": 0,
+        "z_minus": 0,
+        "z_plus": 0,
+    }
+    if shell_count > 0:
+        sampler_shell = qmc.Sobol(d=5, scramble=False)
+        shell_skip = seed + 2 + sobol_skip
+        if shell_skip > 0:
+            sampler_shell.fast_forward(shell_skip)
+        points_shell = sampler_shell.random(n=shell_count)
+
+        face_ids = np.minimum((points_shell[:, 0] * 6.0).astype(np.int64), 5)
+        shell_xyz = np.zeros((shell_count, 3), dtype=np.float64)
+        shell_xyz[:, 0] = points_shell[:, 1]
+        shell_xyz[:, 1] = points_shell[:, 2]
+        shell_xyz[:, 2] = points_shell[:, 3]
+        depth = shell_thickness * points_shell[:, 4]
+
+        mask = face_ids == 0
+        shell_xyz[mask, 0] = depth[mask]
+        shell_face_counts["x_minus"] = int(np.count_nonzero(mask))
+
+        mask = face_ids == 1
+        shell_xyz[mask, 0] = 1.0 - depth[mask]
+        shell_face_counts["x_plus"] = int(np.count_nonzero(mask))
+
+        mask = face_ids == 2
+        shell_xyz[mask, 1] = depth[mask]
+        shell_face_counts["y_minus"] = int(np.count_nonzero(mask))
+
+        mask = face_ids == 3
+        shell_xyz[mask, 1] = 1.0 - depth[mask]
+        shell_face_counts["y_plus"] = int(np.count_nonzero(mask))
+
+        mask = face_ids == 4
+        shell_xyz[mask, 2] = depth[mask]
+        shell_face_counts["z_minus"] = int(np.count_nonzero(mask))
+
+        mask = face_ids == 5
+        shell_xyz[mask, 2] = 1.0 - depth[mask]
+        shell_face_counts["z_plus"] = int(np.count_nonzero(mask))
+
+        theta_shell = np.pi * points_shell[:, 1]
+        phi_shell = 2.0 * np.pi * points_shell[:, 2]
+        coords_shell = np.stack(
+            [
+                shell_xyz[:, 0],
+                shell_xyz[:, 1],
+                shell_xyz[:, 2],
+                theta_shell,
+                phi_shell,
+            ],
+            axis=1,
+        )
+        tensors.append(
+            torch.tensor(coords_shell, dtype=torch.float32, device=physics.dev)
+        )
+
+    x_coll = torch.cat(tensors, dim=0)
+    if x_coll.shape[0] != n_coll:
+        raise RuntimeError(
+            f"Resolved collocation batch has {x_coll.shape[0]} samples, expected {n_coll}."
+        )
+    y_coll = torch.full(
+        (n_coll, 1), float("nan"), dtype=torch.float32, device=physics.dev
+    )
+    summary = {
+        "sampling_mode": mode,
+        "seed": seed,
+        "sobol_skip": sobol_skip,
+        "n_collocation": n_coll,
+        "uniform_count": uniform_count,
+        "center_count": center_count,
+        "boundary_shell_count": shell_count,
+        "boundary_shell_fraction": shell_count / max(1, n_coll),
+        "boundary_shell_thickness": shell_thickness,
+        "shell_face_counts": shell_face_counts,
+    }
+    return x_coll, y_coll, summary
+
+
 def _generate_training_boundary_batch(
     *,
     physics: RadTrans3D_ThermalSingleBandPhysics,
@@ -361,6 +881,29 @@ def _generate_training_boundary_batch(
     return x_b, y_b, summary
 
 
+def _resample_training_collocation_batch(
+    *,
+    physics: RadTrans3D_ThermalSingleBandPhysics,
+    runtime: dict[str, object],
+    step: int,
+    resample_index: int,
+) -> tuple[torch.Tensor, dict[str, object]]:
+    """Rebuild collocation points during Adam without changing other runtime knobs."""
+    runtime_for_resample = dict(runtime)
+    # Use non-overlapping Sobol blocks while keeping the run deterministic.
+    runtime_for_resample["collocation_sobol_skip"] = int(resample_index) * max(
+        1, int(runtime["n_coll"])
+    )
+    x_coll, _, summary = _generate_training_collocation_batch(
+        physics=physics,
+        runtime=runtime_for_resample,
+    )
+    summary["stage"] = "adam"
+    summary["step"] = int(step)
+    summary["resample_index"] = int(resample_index)
+    return x_coll, summary
+
+
 def _boundedness_penalty_terms(
     *,
     model: torch.nn.Module,
@@ -369,8 +912,13 @@ def _boundedness_penalty_terms(
     x_b: torch.Tensor,
     y_b: torch.Tensor,
     device: torch.device,
+    penalty_mode: str = "negative_and_above_one",
 ) -> dict[str, torch.Tensor]:
     """Return targeted soft penalties for negative and above-one raw predictions."""
+    mode = str(penalty_mode)
+    if mode not in {"negative_and_above_one", "negative_only"}:
+        raise ValueError(f"Unknown boundedness penalty mode: {mode!r}.")
+
     def _zero_scalar() -> torch.Tensor:
         return torch.zeros((), dtype=torch.float32, device=device)
 
@@ -394,17 +942,28 @@ def _boundedness_penalty_terms(
         predictions = model(penalty_inputs).reshape(-1)
     else:
         predictions = torch.empty((0,), dtype=torch.float32, device=device)
+    n_boundary = int(x_b.shape[0])
+    boundary_predictions = (
+        predictions[:n_boundary]
+        if n_boundary > 0
+        else torch.empty((0,), dtype=torch.float32, device=device)
+    )
 
     negative_violation = torch.relu(-predictions)
     above_one_violation = torch.relu(predictions - 1.0)
     loss_negative_global = _mean_square_violation(negative_violation)
     loss_above_one_global = _mean_square_violation(above_one_violation)
 
-    boundary_predictions = model(x_b).reshape(-1) if x_b.shape[0] > 0 else torch.empty((0,), dtype=torch.float32, device=device)
     boundary_above_one_violation = torch.relu(boundary_predictions - 1.0)
     loss_above_one_boundary = _mean_square_violation(boundary_above_one_violation)
 
-    inflow_predictions, _ = physics.apply_bc(x_b, y_b, model)
+    if n_boundary > 0 and hasattr(physics, "boundary_inflow_mask_and_sdotn"):
+        _, inflow_mask = physics.boundary_inflow_mask_and_sdotn(x_b)
+        inflow_predictions = boundary_predictions[inflow_mask]
+    elif n_boundary > 0:
+        inflow_predictions, _ = physics.apply_bc(x_b, y_b, model)
+    else:
+        inflow_predictions = torch.empty((0,), dtype=torch.float32, device=device)
     inflow_negative_violation = torch.relu(-inflow_predictions)
     loss_negative_inflow = _mean_square_violation(inflow_negative_violation)
 
@@ -412,7 +971,10 @@ def _boundedness_penalty_terms(
     # baseline drift and the persistent >1 same-ray / random-ray overshoot seen
     # in the formal-candidate audits.
     loss_negative = loss_negative_global + 3.0 * loss_negative_inflow
-    loss_above_one = 1.35 * loss_above_one_global + 0.85 * loss_above_one_boundary
+    if mode == "negative_only":
+        loss_above_one = _zero_scalar()
+    else:
+        loss_above_one = 1.35 * loss_above_one_global + 0.85 * loss_above_one_boundary
     loss_total = loss_negative + loss_above_one
     return {
         "loss_negative_global": loss_negative_global,
@@ -423,6 +985,160 @@ def _boundedness_penalty_terms(
         "loss_above_one_total": loss_above_one,
         "loss_total": loss_total,
     }
+
+
+def _normalise_positive_weights(weights: torch.Tensor) -> torch.Tensor:
+    """Normalise quadrature weights to mean one without changing positivity."""
+    if weights.numel() == 0:
+        return weights
+    weights = torch.clamp(weights, min=1.0e-8)
+    return weights / torch.clamp(weights.mean(), min=1.0e-8)
+
+
+def _quadrature_weight_stats(prefix: str, weights: torch.Tensor) -> dict[str, float]:
+    """Return compact diagnostics for loss quadrature weights."""
+    if weights.numel() == 0:
+        return {
+            f"{prefix}_weight_mean": 0.0,
+            f"{prefix}_weight_max": 0.0,
+            f"{prefix}_weight_min": 0.0,
+            f"{prefix}_weight_q95": 0.0,
+        }
+    detached = weights.detach()
+    return {
+        f"{prefix}_weight_mean": float(detached.mean().item()),
+        f"{prefix}_weight_max": float(detached.max().item()),
+        f"{prefix}_weight_min": float(detached.min().item()),
+        f"{prefix}_weight_q95": float(
+            torch.quantile(detached, 0.95).item()
+        ),
+    }
+
+
+def _build_collocation_quadrature_weights(
+    *,
+    x_coll: torch.Tensor,
+    runtime: dict[str, object],
+) -> tuple[torch.Tensor | None, dict[str, float]]:
+    """Build PINN-style quadrature weights for interior residual samples.
+
+    The legacy objective treats every sampled point equally. The standard PINN
+    integral objective treats points as quadrature nodes, so intentionally
+    over-sampled regions such as the center cube should not automatically
+    receive proportional influence in the RTE loss.
+    """
+    weighting = runtime["residual_weighting"]
+    mode = str(weighting.get("quadrature_weight_mode", "sample_mean"))
+    if mode == "sample_mean":
+        return None, {
+            "quadrature_weight_mode_sample_mean": 1.0,
+            "quadrature_weight_mode_standard_pinn_integral": 0.0,
+            "collocation_solid_angle_weighting": 0.0,
+            "collocation_center_density_correction": 0.0,
+        }
+    if mode != "standard_pinn_integral":
+        raise ValueError(f"Unknown quadrature_weight_mode={mode!r}.")
+
+    weights = torch.ones((x_coll.shape[0],), dtype=torch.float32, device=x_coll.device)
+    use_solid_angle = bool(weighting.get("quadrature_use_solid_angle_measure", False))
+    if use_solid_angle and x_coll.shape[1] >= 4:
+        theta = x_coll[:, 3]
+        weights = weights * torch.clamp(torch.sin(theta), min=1.0e-6)
+
+    use_center_correction = bool(
+        weighting.get("quadrature_center_density_correction", False)
+    )
+    center_correction_applied = False
+    mode_name = str(runtime.get("collocation_sampling_mode", "uniform_center"))
+    shell_fraction = float(runtime.get("collocation_boundary_shell_fraction", 0.0))
+    if use_center_correction and mode_name.startswith("uniform_center") and shell_fraction <= 0.0:
+        center_fraction = float(runtime.get("collocation_center_fraction", 0.5))
+        center_fraction = min(max(center_fraction, 0.0), 1.0)
+        uniform_fraction = max(1.0e-6, 1.0 - center_fraction)
+        center_volume = 0.4**3
+        xyz = x_coll[:, :3]
+        in_center = torch.all((xyz >= 0.3) & (xyz <= 0.7), dim=1)
+        sampling_density = torch.full_like(weights, uniform_fraction)
+        if center_fraction > 0.0:
+            sampling_density = sampling_density + in_center.to(weights.dtype) * (
+                center_fraction / center_volume
+            )
+        weights = weights / torch.clamp(sampling_density, min=1.0e-6)
+        center_correction_applied = True
+
+    weights = _normalise_positive_weights(weights)
+    stats = {
+        "quadrature_weight_mode_sample_mean": 0.0,
+        "quadrature_weight_mode_standard_pinn_integral": 1.0,
+        "collocation_solid_angle_weighting": 1.0 if use_solid_angle else 0.0,
+        "collocation_center_density_correction": (
+            1.0 if center_correction_applied else 0.0
+        ),
+    }
+    stats.update(_quadrature_weight_stats("collocation_quadrature", weights))
+    return weights, stats
+
+
+def _build_inflow_bc_weights(
+    *,
+    physics: RadTrans3D_ThermalSingleBandPhysics,
+    x_b: torch.Tensor,
+    bc_weight_mode: str,
+    bc_near_tangent_threshold: float | None,
+    bc_near_tangent_factor: float | None,
+    quadrature_weight_mode: str = "sample_mean",
+    quadrature_use_solid_angle_measure: bool = False,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Build optional inflow BC weights without changing the target itself."""
+    s_dot_n, inflow_mask = physics.boundary_inflow_mask_and_sdotn(x_b)
+    inflow_sdotn = s_dot_n[inflow_mask]
+    if inflow_sdotn.numel() == 0:
+        empty = torch.empty((0,), dtype=torch.float32, device=x_b.device)
+        return empty, {
+            "bc_weight_mean": 0.0,
+            "bc_weight_max": 0.0,
+            "bc_weight_boosted_fraction": 0.0,
+        }
+
+    weights = torch.ones_like(inflow_sdotn, dtype=torch.float32)
+    if (
+        str(quadrature_weight_mode) == "standard_pinn_integral"
+        and bool(quadrature_use_solid_angle_measure)
+        and x_b.shape[1] >= 4
+    ):
+        theta_inflow = x_b[inflow_mask, 3]
+        weights = weights * torch.clamp(torch.sin(theta_inflow), min=1.0e-6)
+    if str(bc_weight_mode) == "inflow_sdotn":
+        threshold = (
+            -0.25 if bc_near_tangent_threshold is None else float(bc_near_tangent_threshold)
+        )
+        factor = 1.0 if bc_near_tangent_factor is None else float(bc_near_tangent_factor)
+        if factor > 1.0 and threshold < 0.0:
+            closeness = torch.clamp(
+                (inflow_sdotn - float(threshold)) / max(1.0e-6, -float(threshold)),
+                min=0.0,
+                max=1.0,
+            )
+            weights = 1.0 + (factor - 1.0) * closeness
+
+    if str(quadrature_weight_mode) == "standard_pinn_integral":
+        weights = _normalise_positive_weights(weights)
+    boosted_fraction = float(torch.count_nonzero(weights > 1.0).item()) / max(
+        1, int(weights.numel())
+    )
+    stats = {
+        "bc_weight_mean": float(weights.mean().detach().item()),
+        "bc_weight_max": float(weights.max().detach().item()),
+        "bc_weight_boosted_fraction": boosted_fraction,
+        "bc_solid_angle_weighting": (
+            1.0
+            if str(quadrature_weight_mode) == "standard_pinn_integral"
+            and bool(quadrature_use_solid_angle_measure)
+            else 0.0
+        ),
+    }
+    stats.update(_quadrature_weight_stats("bc_quadrature", weights))
+    return weights, stats
 
 
 def _build_short_path_ray_table() -> dict[str, np.ndarray]:
@@ -564,7 +1280,7 @@ def _compute_short_path_monitor_snapshot(
     i_ref = np.asarray(reference_result.values, dtype=np.float64).reshape(-1)
     diff = i_raw - i_ref
     abs_diff = np.abs(diff)
-    return {
+    summary = {
         "number_of_rays": int(i_ref.size),
         "mean_signed_diff": float(np.mean(diff)),
         "mean_abs_diff": float(np.mean(abs_diff)),
@@ -573,6 +1289,8 @@ def _compute_short_path_monitor_snapshot(
         "mean_ref": float(np.mean(i_ref)),
         "count_above_1": int(np.count_nonzero(i_raw > 1.0)),
     }
+    summary.update(relative_error_statistics(i_raw, i_ref))
+    return summary
 
 
 def _compute_formal_micro_monitor_snapshot(
@@ -648,7 +1366,7 @@ def _compute_random_validation_snapshot(
     diff = i_raw - i_ref
     abs_diff = np.abs(diff)
     boundedness = boundedness_stats(i_raw)
-    return {
+    summary = {
         "number_of_rays": int(i_raw.size),
         "mean_abs_diff": float(np.mean(abs_diff)),
         "rmse": float(np.sqrt(np.mean(np.square(diff)))),
@@ -656,6 +1374,8 @@ def _compute_random_validation_snapshot(
         "relative_l2": float(np.linalg.norm(diff) / max(1.0e-12, np.linalg.norm(i_ref))),
         "boundedness": boundedness,
     }
+    summary.update(relative_error_statistics(i_raw, i_ref))
+    return summary
 
 
 def _build_validation_score(snapshot: dict[str, object]) -> float | None:
@@ -769,39 +1489,54 @@ def _collect_training_monitor_snapshot(
     reference_suite: dict[str, dict[str, np.ndarray]] | None = None,
     validation_random_rays: int = 0,
 ) -> dict[str, object]:
+    can_use_pure_absorption_reference = (
+        abs(float(getattr(case_config, "sigma_s_default", 0.0))) <= 1.0e-12
+    )
     boundary_snapshot = _compute_boundary_monitor_snapshot(
         model=model,
         physics=physics,
         n_boundary_samples=n_boundary_samples,
         sampling_seed=sampling_seed,
     )
-    short_path_snapshot = _compute_short_path_monitor_snapshot(
-        model=model,
-        case_config=case_config,
-        physics=physics,
-        wavelength_nm=float(physics.wavelength_nm),
-        radiance_mode=str(physics.radiance_mode),
+    short_path_snapshot = (
+        _compute_short_path_monitor_snapshot(
+            model=model,
+            case_config=case_config,
+            physics=physics,
+            wavelength_nm=float(physics.wavelength_nm),
+            radiance_mode=str(physics.radiance_mode),
+        )
+        if can_use_pure_absorption_reference
+        else None
     )
-    micro_ray_monitor = _compute_formal_micro_monitor_snapshot(
-        model=model,
-        case_name=case_config.name,
-        device=physics.dev,
-        wavelength_nm=float(physics.wavelength_nm),
-        radiance_mode=str(physics.radiance_mode),
+    micro_ray_monitor = (
+        _compute_formal_micro_monitor_snapshot(
+            model=model,
+            case_name=case_config.name,
+            device=physics.dev,
+            wavelength_nm=float(physics.wavelength_nm),
+            radiance_mode=str(physics.radiance_mode),
+        )
+        if can_use_pure_absorption_reference
+        else None
     )
     reference_validation = _compute_reference_validation_snapshot(
         model=model,
         device=physics.dev,
         reference_suite=reference_suite,
     )
-    random_validation = _compute_random_validation_snapshot(
-        model=model,
-        device=physics.dev,
-        case_name=case_config.name,
-        wavelength_nm=float(physics.wavelength_nm),
-        radiance_mode=str(physics.radiance_mode),
-        n_rays=int(validation_random_rays),
-        seed=int(sampling_seed) + 77,
+    random_validation = (
+        _compute_random_validation_snapshot(
+            model=model,
+            device=physics.dev,
+            case_name=case_config.name,
+            wavelength_nm=float(physics.wavelength_nm),
+            radiance_mode=str(physics.radiance_mode),
+            n_rays=int(validation_random_rays),
+            seed=int(sampling_seed) + 77,
+        )
+        if can_use_pure_absorption_reference
+        else None
     )
     boundedness_monitor = _build_boundedness_monitor(
         boundary_monitor=boundary_snapshot,
@@ -817,6 +1552,7 @@ def _collect_training_monitor_snapshot(
         "reference_validation": reference_validation,
         "random_validation": random_validation,
         "boundedness_monitor": boundedness_monitor,
+        "pure_absorption_reference_monitors_enabled": can_use_pure_absorption_reference,
     }
     snapshot["validation_score"] = _build_validation_score(snapshot)
     return snapshot
@@ -830,10 +1566,14 @@ def _compute_loss_and_backward(
     x_b: torch.Tensor,
     y_b: torch.Tensor,
     optimizer,
+    runtime: dict[str, object],
     lambda_bc: float,
     lambda_rte: float,
     lambda_bound: float,
     residual_chunk_size: int,
+    bc_weight_mode: str,
+    bc_near_tangent_threshold: float | None,
+    bc_near_tangent_factor: float | None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute weighted BC + residual losses and backprop chunk-by-chunk.
 
@@ -852,10 +1592,37 @@ def _compute_loss_and_backward(
     bound_above_one_loss = torch.zeros((), dtype=torch.float32, device=device)
     bound_total_loss = torch.zeros((), dtype=torch.float32, device=device)
     total_loss = torch.zeros((), dtype=torch.float32, device=device)
+    bc_weight_stats = {
+        "bc_weight_mean": 1.0,
+        "bc_weight_max": 1.0,
+        "bc_weight_boosted_fraction": 0.0,
+    }
+
+    weighting = runtime["residual_weighting"]
+    quadrature_mode = str(weighting.get("quadrature_weight_mode", "sample_mean"))
+    quadrature_use_solid_angle = bool(
+        weighting.get("quadrature_use_solid_angle_measure", False)
+    )
 
     u_pred_b, u_train_b = physics.apply_bc(x_b, y_b, model)
     if u_pred_b.numel() > 0:
-        bc_loss = torch.mean((u_pred_b - u_train_b) ** 2)
+        bc_weights, bc_weight_stats = _build_inflow_bc_weights(
+            physics=physics,
+            x_b=x_b,
+            bc_weight_mode=bc_weight_mode,
+            bc_near_tangent_threshold=bc_near_tangent_threshold,
+            bc_near_tangent_factor=bc_near_tangent_factor,
+            quadrature_weight_mode=quadrature_mode,
+            quadrature_use_solid_angle_measure=quadrature_use_solid_angle,
+        )
+        bc_sq = (u_pred_b - u_train_b) ** 2
+        if bc_weights.numel() == bc_sq.numel():
+            bc_loss = torch.sum(bc_sq * bc_weights) / torch.clamp(
+                torch.sum(bc_weights),
+                min=1.0,
+            )
+        else:
+            bc_loss = torch.mean(bc_sq)
         weighted_bc = lambda_bc * bc_loss
         weighted_bc.backward()
         total_loss = total_loss + weighted_bc.detach()
@@ -868,6 +1635,12 @@ def _compute_loss_and_backward(
             x_b=x_b,
             y_b=y_b,
             device=device,
+            penalty_mode=str(
+                weighting.get(
+                    "boundedness_penalty_mode",
+                    "negative_and_above_one",
+                )
+            ),
         )
         bound_negative_loss = bound_losses["loss_negative_total"]
         bound_above_one_loss = bound_losses["loss_above_one_total"]
@@ -879,18 +1652,34 @@ def _compute_loss_and_backward(
 
     n_coll = int(x_coll.shape[0])
     chunk_size = max(1, min(int(residual_chunk_size), n_coll)) if n_coll > 0 else 1
+    collocation_weights, collocation_weight_stats = _build_collocation_quadrature_weights(
+        x_coll=x_coll,
+        runtime=runtime,
+    )
+    collocation_weight_sum = (
+        None
+        if collocation_weights is None
+        else torch.clamp(torch.sum(collocation_weights), min=1.0e-8)
+    )
     for start in range(0, n_coll, chunk_size):
         end = min(start + chunk_size, n_coll)
         x_chunk = x_coll[start:end]
-        chunk_weight = float(end - start) / float(n_coll)
         residual_chunk = physics.compute_res_thermal(
             model,
             x_chunk,
             scaled_residual=True,
         )
-        chunk_mse = torch.mean(residual_chunk**2)
-        residual_loss = residual_loss + chunk_mse.detach() * chunk_weight
-        weighted_chunk = lambda_rte * chunk_mse * chunk_weight
+        residual_sq = residual_chunk**2
+        if collocation_weights is None:
+            chunk_weight = float(end - start) / float(n_coll)
+            chunk_mse = torch.mean(residual_sq)
+            residual_loss = residual_loss + chunk_mse.detach() * chunk_weight
+            weighted_chunk = lambda_rte * chunk_mse * chunk_weight
+        else:
+            weight_chunk = collocation_weights[start:end]
+            weighted_chunk_mse = torch.sum(residual_sq * weight_chunk) / collocation_weight_sum
+            residual_loss = residual_loss + weighted_chunk_mse.detach()
+            weighted_chunk = lambda_rte * weighted_chunk_mse
         weighted_chunk.backward()
         total_loss = total_loss + weighted_chunk.detach()
 
@@ -919,8 +1708,37 @@ def _compute_loss_and_backward(
         "lambda_bc": float(lambda_bc),
         "lambda_rte": float(lambda_rte),
         "lambda_bound": float(lambda_bound),
+        "boundedness_penalty_mode_negative_only": float(
+            str(
+                weighting.get(
+                    "boundedness_penalty_mode",
+                    "negative_and_above_one",
+                )
+            )
+            == "negative_only"
+        ),
         "residual_chunk_size": int(chunk_size),
+        "bc_weight_mean": float(bc_weight_stats["bc_weight_mean"]),
+        "bc_weight_max": float(bc_weight_stats["bc_weight_max"]),
+        "bc_weight_boosted_fraction": float(
+            bc_weight_stats["bc_weight_boosted_fraction"]
+        ),
+        "quadrature_weight_mode_standard_pinn_integral": float(
+            collocation_weight_stats["quadrature_weight_mode_standard_pinn_integral"]
+        ),
+        "collocation_solid_angle_weighting": float(
+            collocation_weight_stats["collocation_solid_angle_weighting"]
+        ),
+        "collocation_center_density_correction": float(
+            collocation_weight_stats["collocation_center_density_correction"]
+        ),
     }
+    for key, value in collocation_weight_stats.items():
+        if key not in metrics:
+            metrics[key] = float(value)
+    for key, value in bc_weight_stats.items():
+        if key not in metrics:
+            metrics[key] = float(value)
     return total_loss, metrics
 
 
@@ -933,6 +1751,118 @@ def _progress_interval(total_steps: int) -> int:
     if total_steps <= 300:
         return 10
     return 25
+
+
+def _update_adam_early_stop_state(
+    *,
+    step: int,
+    loss_total: float,
+    state: dict[str, object],
+) -> bool:
+    """Track Adam loss-plateau state and report whether early stop should trigger."""
+    if not bool(state.get("enabled", False)):
+        return False
+
+    warmup = int(state.get("warmup", 0))
+    patience = int(state.get("patience", 0))
+    min_delta = float(state.get("min_delta", 0.0))
+    best_loss = state.get("best_loss")
+
+    if best_loss is None:
+        state["best_loss"] = float(loss_total)
+        state["best_step"] = int(step)
+        state["stale_steps"] = 0
+        return False
+
+    best_loss_value = float(best_loss)
+    improvement_threshold = best_loss_value * (1.0 - min_delta)
+    if float(loss_total) < improvement_threshold:
+        state["best_loss"] = float(loss_total)
+        state["best_step"] = int(step)
+        state["stale_steps"] = 0
+        return False
+
+    if step <= warmup:
+        return False
+
+    state["stale_steps"] = int(state.get("stale_steps", 0)) + 1
+    if patience > 0 and int(state["stale_steps"]) >= patience:
+        state["triggered"] = True
+        state["stop_step"] = int(step)
+        return True
+    return False
+
+
+def _build_lbfgs_boundary_relax_state(
+    *,
+    runtime: dict[str, object],
+    initial_lambda_bc: float,
+) -> dict[str, object]:
+    """Create mutable state for optional late-LBFGS BC-weight relaxation."""
+    relaxed_lambda_bc = runtime.get("lbfgs_boundary_relax_lambda_bc")
+    rmse_threshold = runtime.get("lbfgs_boundary_relax_rmse_threshold")
+    q95_threshold = runtime.get("lbfgs_boundary_relax_q95_threshold")
+    monitor_interval = int(runtime.get("lbfgs_boundary_relax_monitor_interval", 0))
+    enabled = (
+        monitor_interval > 0
+        and relaxed_lambda_bc is not None
+        and rmse_threshold is not None
+        and q95_threshold is not None
+    )
+    return {
+        "enabled": bool(enabled),
+        "monitor_interval": monitor_interval,
+        "min_iter": int(runtime.get("lbfgs_boundary_relax_min_iter", 0)),
+        "rmse_threshold": None if rmse_threshold is None else float(rmse_threshold),
+        "q95_threshold": None if q95_threshold is None else float(q95_threshold),
+        "initial_lambda_bc": float(initial_lambda_bc),
+        "relaxed_lambda_bc": (
+            None if relaxed_lambda_bc is None else float(relaxed_lambda_bc)
+        ),
+        "current_lambda_bc": float(initial_lambda_bc),
+        "triggered": False,
+        "trigger_step": None,
+        "trigger_rmse": None,
+        "trigger_q95": None,
+        "checks": [],
+    }
+
+
+def _update_lbfgs_boundary_relax_state(
+    *,
+    step: int,
+    boundary_snapshot: dict[str, object],
+    state: dict[str, object],
+) -> bool:
+    """Update late-LBFGS BC relaxation state from a boundary-only snapshot."""
+    if not bool(state.get("enabled", False)):
+        return False
+
+    overall = boundary_snapshot.get("overall", {})
+    rmse = float(overall.get("rmse", float("inf")))
+    q95 = float(overall.get("q95", float("inf")))
+    state["checks"].append(
+        {
+            "step": int(step),
+            "rmse": rmse,
+            "q95": q95,
+            "lambda_bc_before": float(state["current_lambda_bc"]),
+        }
+    )
+
+    if bool(state.get("triggered", False)):
+        return False
+    if int(step) < int(state.get("min_iter", 0)):
+        return False
+    if rmse > float(state["rmse_threshold"]) or q95 > float(state["q95_threshold"]):
+        return False
+
+    state["triggered"] = True
+    state["trigger_step"] = int(step)
+    state["trigger_rmse"] = rmse
+    state["trigger_q95"] = q95
+    state["current_lambda_bc"] = float(state["relaxed_lambda_bc"])
+    return True
 
 
 def _print_training_progress(
@@ -969,12 +1899,52 @@ def _run_adam_stage(
     y_b: torch.Tensor,
     runtime: dict[str, object],
     training_started_at: float,
-) -> list[dict[str, float]]:
+    monitor_callback: Callable[[str, int], dict[str, object]] | None = None,
+    monitor_seed_base: int = 0,
+    stage_label: str = "adam",
+) -> tuple[
+    list[dict[str, float]],
+    dict[str, object],
+    torch.Tensor,
+    dict[str, object],
+    dict[str, object],
+]:
     """Run the Adam warm-up stage with reduced PDE residual weight."""
     history: list[dict[str, float]] = []
     adam_iters = int(runtime["adam_iters"])
+    adaptive_state: dict[str, object] = {
+        "enabled": bool(runtime.get("adaptive_sampling_enabled", False)),
+        "warmup_steps": int(runtime.get("adaptive_warmup_steps", 0)),
+        "refresh_interval": int(runtime.get("adaptive_refresh_interval", 0)),
+        "candidate_count": int(runtime.get("adaptive_candidate_count", 0)),
+        "adaptive_fraction": float(runtime.get("adaptive_fraction", 0.0)),
+        "topk_fraction": float(runtime.get("adaptive_topk_fraction", 0.5)),
+        "score_chunk_size": int(runtime.get("adaptive_score_chunk_size", 256)),
+        "refresh_count": 0,
+        "refreshes": [],
+        "disabled_after_error": False,
+        "last_error": None,
+    }
+    resample_state: dict[str, object] = {
+        "enabled": int(runtime.get("collocation_resample_interval", 0)) > 0,
+        "interval": int(runtime.get("collocation_resample_interval", 0)),
+        "warmup_steps": int(runtime.get("collocation_resample_warmup_steps", 0)),
+        "resample_count": 0,
+        "resamples": [],
+    }
     if adam_iters <= 0:
-        return history
+        return history, {
+            "enabled": False,
+            "warmup": 0,
+            "patience": 0,
+            "min_delta": 0.0,
+            "triggered": False,
+            "stop_step": None,
+            "best_step": None,
+            "best_loss": None,
+            "stale_steps": 0,
+            "completed_steps": 0,
+        }, x_coll, adaptive_state, resample_state
 
     weighting = runtime["residual_weighting"]
     lambda_bc_adam = _resolved_stage_value(
@@ -985,10 +1955,62 @@ def _run_adam_stage(
         weighting.get("lambda_bound_adam"),
         weighting.get("lambda_bound", 0.0),
     )
+    bc_weight_mode = str(weighting.get("bc_weight_mode", "uniform"))
+    bc_near_tangent_threshold = weighting.get("bc_near_tangent_threshold")
+    bc_near_tangent_factor = weighting.get("bc_near_tangent_factor")
+    monitor_interval = int(runtime.get("monitor_interval_adam", 0))
+    early_stop_state: dict[str, object] = {
+        "enabled": int(runtime.get("adam_early_stop_patience", 0)) > 0,
+        "warmup": int(runtime.get("adam_early_stop_warmup", 0)),
+        "patience": int(runtime.get("adam_early_stop_patience", 0)),
+        "min_delta": float(runtime.get("adam_early_stop_min_delta", 0.0)),
+        "triggered": False,
+        "stop_step": None,
+        "best_step": None,
+        "best_loss": None,
+        "stale_steps": 0,
+        "completed_steps": 0,
+    }
     print_interval = _progress_interval(adam_iters)
     stage_started_at = time.time()
     optimizer = torch.optim.Adam(model.parameters(), lr=float(runtime["adam_lr"]))
+    adaptive_enabled = bool(adaptive_state["enabled"])
+    adaptive_enabled = adaptive_enabled and float(adaptive_state["adaptive_fraction"]) > 0.0
+    adaptive_enabled = adaptive_enabled and int(adaptive_state["refresh_interval"]) > 0
+    adaptive_enabled = adaptive_enabled and int(adaptive_state["candidate_count"]) > 0
+    adaptive_state["enabled"] = bool(adaptive_enabled)
+    resample_enabled = bool(resample_state["enabled"])
+    resample_enabled = resample_enabled and int(resample_state["interval"]) > 0
+    resample_state["enabled"] = bool(resample_enabled)
+    base_collocation = x_coll.detach().clone()
     for step in range(1, adam_iters + 1):
+        if (
+            resample_enabled
+            and step > 1
+            and step > int(resample_state["warmup_steps"])
+            and (step - 1) % int(resample_state["interval"]) == 0
+        ):
+            resample_index = int(resample_state["resample_count"]) + 1
+            x_coll, resample_summary = _resample_training_collocation_batch(
+                physics=physics,
+                runtime=runtime,
+                step=step - 1,
+                resample_index=resample_index,
+            )
+            base_collocation = x_coll.detach().clone()
+            resample_state["resample_count"] = resample_index
+            resample_state["resamples"].append(resample_summary)
+            print(
+                (
+                    f"[train][{stage_label}][resample] "
+                    f"after_step={step - 1}/{adam_iters} "
+                    f"resample_index={resample_index} "
+                    f"seed={resample_summary['seed']} "
+                    f"sobol_skip={resample_summary.get('sobol_skip', 0)} "
+                    f"n_coll={resample_summary['n_collocation']}"
+                ),
+                flush=True,
+            )
         _, metrics = _compute_loss_and_backward(
             model=model,
             physics=physics,
@@ -996,25 +2018,116 @@ def _run_adam_stage(
             x_b=x_b,
             y_b=y_b,
             optimizer=optimizer,
+            runtime=runtime,
             lambda_bc=lambda_bc_adam,
             lambda_rte=float(weighting["lambda_rte_adam"]),
             lambda_bound=lambda_bound_adam,
             residual_chunk_size=int(runtime["residual_chunk_size"]),
+            bc_weight_mode=bc_weight_mode,
+            bc_near_tangent_threshold=bc_near_tangent_threshold,
+            bc_near_tangent_factor=bc_near_tangent_factor,
         )
         optimizer.step()
-        metrics["stage"] = "adam"
+        metrics["stage"] = stage_label
         metrics["step"] = step
+        metrics["adaptive_refreshed"] = 0.0
+        metrics["collocation_resampled_count"] = float(
+            resample_state["resample_count"]
+        )
         history.append(metrics)
+        early_stop_state["completed_steps"] = len(history)
         if step == 1 or step == adam_iters or step % print_interval == 0:
             _print_training_progress(
-                stage="adam",
+                stage=stage_label,
                 step=step,
                 total_steps=adam_iters,
                 metrics=metrics,
                 stage_started_at=stage_started_at,
                 training_started_at=training_started_at,
             )
-    return history
+        if (
+            monitor_callback is not None
+            and monitor_interval > 0
+            and step != adam_iters
+            and step % monitor_interval == 0
+        ):
+            monitor_callback(
+                f"{stage_label}_step_{step:04d}",
+                int(monitor_seed_base) + step,
+            )
+        if (
+            adaptive_enabled
+            and step >= int(adaptive_state["warmup_steps"])
+            and step != adam_iters
+            and step % int(adaptive_state["refresh_interval"]) == 0
+        ):
+            refresh_seed = int(runtime["seed"]) + 100000 + step
+            try:
+                x_coll, refresh_summary = refresh_collocation_with_residual_adaptive_points(
+                    model=model,
+                    physics=physics,
+                    base_collocation=base_collocation,
+                    n_collocation=int(runtime["n_coll"]),
+                    adaptive_fraction=float(adaptive_state["adaptive_fraction"]),
+                    candidate_count=int(adaptive_state["candidate_count"]),
+                    topk_fraction=float(adaptive_state["topk_fraction"]),
+                    score_chunk_size=int(adaptive_state["score_chunk_size"]),
+                    seed=refresh_seed,
+                )
+            except torch.cuda.OutOfMemoryError as exc:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                adaptive_enabled = False
+                adaptive_state["disabled_after_error"] = True
+                adaptive_state["last_error"] = str(exc)
+                print(
+                    (
+                        f"[train][{stage_label}][adaptive] disabled_after_oom "
+                        f"step={step}/{adam_iters} error={exc}"
+                    ),
+                    flush=True,
+                )
+            else:
+                refresh_summary["stage"] = "adam"
+                refresh_summary["step"] = int(step)
+                adaptive_state["refresh_count"] = int(adaptive_state["refresh_count"]) + 1
+                adaptive_state["refreshes"].append(refresh_summary)
+                metrics["adaptive_refreshed"] = 1.0
+                metrics["adaptive_candidate_q95"] = float(
+                    refresh_summary["candidate_score_stats"]["q95"]
+                )
+                metrics["adaptive_selected_mean"] = float(
+                    refresh_summary["selected_score_stats"]["mean"]
+                )
+                print(
+                    (
+                        f"[train][{stage_label}][adaptive] "
+                        f"step={step}/{adam_iters} "
+                        f"candidate_q95={float(refresh_summary['candidate_score_stats']['q95']):.6f} "
+                        f"selected_mean={float(refresh_summary['selected_score_stats']['mean']):.6f} "
+                        f"adaptive_count={refresh_summary['adaptive_count']} "
+                        f"base_count={refresh_summary['base_count']}"
+                    ),
+                    flush=True,
+                )
+        if _update_adam_early_stop_state(
+            step=step,
+            loss_total=float(metrics["loss_total"]),
+            state=early_stop_state,
+        ):
+            print(
+                (
+                    f"[train][{stage_label}] early_stop step={step}/{adam_iters} "
+                    f"best_step={early_stop_state['best_step']} "
+                    f"best_loss={float(early_stop_state['best_loss']):.6f} "
+                    f"warmup={early_stop_state['warmup']} "
+                    f"patience={early_stop_state['patience']} "
+                    f"min_delta={float(early_stop_state['min_delta']):.6g}"
+                ),
+                flush=True,
+            )
+            break
+    return history, early_stop_state, x_coll, adaptive_state, resample_state
 
 
 def _run_lbfgs_stage(
@@ -1026,12 +2139,18 @@ def _run_lbfgs_stage(
     y_b: torch.Tensor,
     runtime: dict[str, object],
     training_started_at: float,
-) -> list[dict[str, float]]:
+    boundary_monitor_sample_count: int,
+    boundary_monitor_seed_base: int,
+    stage_label: str = "lbfgs",
+) -> tuple[list[dict[str, float]], dict[str, object]]:
     """Run the L-BFGS stage with the fully restored residual weight."""
     history: list[dict[str, float]] = []
     lbfgs_max_iter = int(runtime["lbfgs_max_iter"])
     if lbfgs_max_iter <= 0:
-        return history
+        return history, _build_lbfgs_boundary_relax_state(
+            runtime=runtime,
+            initial_lambda_bc=0.0,
+        )
 
     weighting = runtime["residual_weighting"]
     lambda_bc_lbfgs = _resolved_stage_value(
@@ -1041,6 +2160,13 @@ def _run_lbfgs_stage(
     lambda_bound_lbfgs = _resolved_stage_value(
         weighting.get("lambda_bound_lbfgs"),
         weighting.get("lambda_bound", 0.0),
+    )
+    bc_weight_mode = str(weighting.get("bc_weight_mode", "uniform"))
+    bc_near_tangent_threshold = weighting.get("bc_near_tangent_threshold")
+    bc_near_tangent_factor = weighting.get("bc_near_tangent_factor")
+    bc_relax_state = _build_lbfgs_boundary_relax_state(
+        runtime=runtime,
+        initial_lambda_bc=lambda_bc_lbfgs,
     )
     optimizer = torch.optim.LBFGS(
         model.parameters(),
@@ -1065,13 +2191,17 @@ def _run_lbfgs_stage(
             x_b=x_b,
             y_b=y_b,
             optimizer=optimizer,
-            lambda_bc=lambda_bc_lbfgs,
+            runtime=runtime,
+            lambda_bc=float(bc_relax_state["current_lambda_bc"]),
             lambda_rte=float(weighting["lambda_rte_lbfgs"]),
             lambda_bound=lambda_bound_lbfgs,
             residual_chunk_size=int(runtime["residual_chunk_size"]),
+            bc_weight_mode=bc_weight_mode,
+            bc_near_tangent_threshold=bc_near_tangent_threshold,
+            bc_near_tangent_factor=bc_near_tangent_factor,
         )
         iteration_counter["count"] += 1
-        metrics["stage"] = "lbfgs"
+        metrics["stage"] = stage_label
         metrics["step"] = iteration_counter["count"]
         history.append(metrics)
         current_step = iteration_counter["count"]
@@ -1081,17 +2211,43 @@ def _run_lbfgs_stage(
             or current_step % print_interval == 0
         ):
             _print_training_progress(
-                stage="lbfgs",
+                stage=stage_label,
                 step=current_step,
                 total_steps=lbfgs_max_iter,
                 metrics=metrics,
                 stage_started_at=stage_started_at,
                 training_started_at=training_started_at,
             )
+        relax_interval = int(bc_relax_state.get("monitor_interval", 0))
+        if (
+            bool(bc_relax_state.get("enabled", False))
+            and relax_interval > 0
+            and current_step % relax_interval == 0
+        ):
+            boundary_snapshot = _compute_boundary_monitor_snapshot(
+                model=model,
+                physics=physics,
+                n_boundary_samples=int(boundary_monitor_sample_count),
+                sampling_seed=int(boundary_monitor_seed_base) + current_step,
+            )
+            if _update_lbfgs_boundary_relax_state(
+                step=current_step,
+                boundary_snapshot=boundary_snapshot,
+                state=bc_relax_state,
+            ):
+                print(
+                    (
+                        f"[train][{stage_label}] boundary_relax step={current_step}/{lbfgs_max_iter} "
+                        f"rmse={float(boundary_snapshot['overall']['rmse']):.6f} "
+                        f"q95={float(boundary_snapshot['overall']['q95']):.6f} "
+                        f"lambda_bc={lambda_bc_lbfgs:.3f}->{float(bc_relax_state['current_lambda_bc']):.3f}"
+                    ),
+                    flush=True,
+                )
         return total_loss
 
     optimizer.step(closure)
-    return history
+    return history, bc_relax_state
 
 
 def train_single_case(
@@ -1135,9 +2291,9 @@ def train_single_case(
         explicit_residual_scale=runtime["residual_weighting"]["explicit_residual_scale"],
     )
 
-    x_coll, _ = physics.generate_collocation_points(
-        int(runtime["n_coll"]),
-        sampling_seed=int(runtime["seed"]),
+    x_coll, _, collocation_sampling_summary = _generate_training_collocation_batch(
+        physics=physics,
+        runtime=runtime,
     )
     x_b, y_b, boundary_sampling_summary = _generate_training_boundary_batch(
         physics=physics,
@@ -1152,6 +2308,9 @@ def train_single_case(
             neurons=int(runtime["neurons"]),
             activation=str(runtime["activation"]),
             batch_size=int(runtime["n_coll"]) + int(runtime["n_boundary"]),
+            output_transform=str(runtime["output_transform"]),
+            output_softplus_beta=float(runtime["output_softplus_beta"]),
+            output_offset=float(runtime["output_offset"]),
         ),
     )
     _set_global_seed(int(runtime["seed"]))
@@ -1186,6 +2345,7 @@ def train_single_case(
         },
         run_dir / "physics_config.json",
     )
+    save_json(collocation_sampling_summary, run_dir / "collocation_sampling_summary.json")
     save_json(boundary_sampling_summary, run_dir / "boundary_sampling_summary.json")
     save_json(
         {
@@ -1210,8 +2370,15 @@ def train_single_case(
     checkpoint_selection_rows: list[dict[str, object]] = []
     training_started_at = time.time()
     training_performed = False
+    adam_early_stop_info: dict[str, object] | None = None
+    adaptive_sampling_info: dict[str, object] | None = None
+    collocation_resampling_info: dict[str, object] | None = None
+    lbfgs_boundary_relax_info: dict[str, object] | None = None
+    second_stage_info: dict[str, object] | None = None
     model_after_adam_path: Path | None = None
     model_after_adam_state_path: Path | None = None
+    model_after_second_stage_path: Path | None = None
+    model_after_second_stage_state_path: Path | None = None
     model_best_by_validation_path: Path | None = None
     model_best_by_validation_state_path: Path | None = None
     best_validation_score: float | None = None
@@ -1226,14 +2393,45 @@ def train_single_case(
             (
                 f"[train][setup] case={case_name} quality={quality_name} device={device} "
                 f"n_coll={runtime['n_coll']} n_boundary={runtime['n_boundary']} "
+                f"output_transform={runtime['output_transform']} "
+                f"output_softplus_beta={runtime['output_softplus_beta']} "
+                f"second_stage_enabled={runtime['second_stage_enabled']} "
+                f"second_stage_output={runtime['second_stage_output_transform']} "
+                f"second_stage_adam={runtime['second_stage_adam_iters']} "
+                f"second_stage_lbfgs={runtime['second_stage_lbfgs_max_iter']} "
                 f"adam_iters={runtime['adam_iters']} lbfgs_max_iter={runtime['lbfgs_max_iter']} "
+                f"adam_early_stop_patience={runtime['adam_early_stop_patience']} "
+                f"adam_early_stop_warmup={runtime['adam_early_stop_warmup']} "
+                f"adam_early_stop_min_delta={runtime['adam_early_stop_min_delta']:.6g} "
+                f"lbfgs_boundary_relax_interval={runtime['lbfgs_boundary_relax_monitor_interval']} "
+                f"lbfgs_boundary_relax_min_iter={runtime['lbfgs_boundary_relax_min_iter']} "
+                f"lbfgs_boundary_relax_rmse={runtime['lbfgs_boundary_relax_rmse_threshold']} "
+                f"lbfgs_boundary_relax_q95={runtime['lbfgs_boundary_relax_q95_threshold']} "
+                f"lbfgs_boundary_relax_lambda_bc={runtime['lbfgs_boundary_relax_lambda_bc']} "
+                f"collocation_mode={runtime['collocation_sampling_mode']} "
+                f"shell_fraction={runtime['collocation_boundary_shell_fraction']:.3f} "
+                f"shell_thickness={runtime['collocation_boundary_shell_thickness']:.3f} "
+                f"collocation_resample_interval={runtime['collocation_resample_interval']} "
+                f"collocation_resample_warmup={runtime['collocation_resample_warmup_steps']} "
                 f"boundary_mode={runtime['boundary_sampling_mode']} "
-                f"oversample={runtime['boundary_sampling_oversample_factor']}"
+                f"oversample={runtime['boundary_sampling_oversample_factor']} "
+                f"monitor_interval_adam={runtime['monitor_interval_adam']} "
+                f"adaptive_sampling={runtime['adaptive_sampling_enabled']} "
+                f"adaptive_fraction={runtime['adaptive_fraction']:.3f} "
+                f"adaptive_refresh={runtime['adaptive_refresh_interval']} "
+                f"adaptive_candidates={runtime['adaptive_candidate_count']} "
+                f"bc_weight_mode={runtime['residual_weighting'].get('bc_weight_mode', 'uniform')} "
+                f"bc_weight_threshold={runtime['residual_weighting'].get('bc_near_tangent_threshold')} "
+                f"bc_weight_factor={runtime['residual_weighting'].get('bc_near_tangent_factor')}"
             ),
             flush=True,
         )
         print(
             f"[train][setup] boundary_surface_counts={surface_counts} inflow_counts={inflow_counts}",
+            flush=True,
+        )
+        print(
+            f"[train][setup] collocation_summary={collocation_sampling_summary}",
             flush=True,
         )
 
@@ -1255,14 +2453,36 @@ def train_single_case(
             validation_random_rays=int(runtime["validation_random_rays"]),
         )
         monitor_history.append(snapshot)
+        short_path_monitor = snapshot.get("short_path_monitor")
+        micro_ray_monitor = snapshot.get("micro_ray_monitor")
+        short_path_mean_abs = (
+            float("nan")
+            if short_path_monitor is None
+            else float(short_path_monitor["mean_abs_diff"])
+        )
+        micro_short_path_mean_abs = (
+            float("nan")
+            if micro_ray_monitor is None
+            else float(micro_ray_monitor["per_category"]["short_path"]["mean_abs_diff"])
+        )
+        micro_near_tangent_mean_abs = (
+            float("nan")
+            if micro_ray_monitor is None
+            else float(micro_ray_monitor["per_category"]["near_tangent_path"]["mean_abs_diff"])
+        )
+        micro_above_one = (
+            float("nan")
+            if micro_ray_monitor is None
+            else float(micro_ray_monitor["boundedness"]["fraction_above_1"])
+        )
         selection_row = {
             "label": label,
             "validation_score": snapshot.get("validation_score"),
             "inflow_boundary_rmse": snapshot["boundary_monitor"]["overall"]["rmse"],
             "inflow_boundary_mean": snapshot["boundary_monitor"]["overall"]["mean"],
-            "short_path_mean_abs_diff": snapshot["short_path_monitor"]["mean_abs_diff"],
-            "micro_short_path_mean_abs_diff": snapshot["micro_ray_monitor"]["per_category"]["short_path"]["mean_abs_diff"],
-            "micro_near_tangent_mean_abs_diff": snapshot["micro_ray_monitor"]["per_category"]["near_tangent_path"]["mean_abs_diff"],
+            "short_path_mean_abs_diff": short_path_mean_abs,
+            "micro_short_path_mean_abs_diff": micro_short_path_mean_abs,
+            "micro_near_tangent_mean_abs_diff": micro_near_tangent_mean_abs,
             "reference_mean_relative_l2": (
                 None
                 if snapshot["reference_validation"] is None
@@ -1272,15 +2492,25 @@ def train_single_case(
             "mean_above_1_fraction": snapshot["boundedness_monitor"]["aggregate"]["mean_above_1_fraction"],
         }
         checkpoint_selection_rows.append(selection_row)
+        random_above_one = (
+            float("nan")
+            if snapshot["random_validation"] is None
+            else snapshot["random_validation"]["boundedness"]["fraction_above_1"]
+        )
+        validation_score = (
+            float("nan")
+            if snapshot.get("validation_score") is None
+            else float(snapshot["validation_score"])
+        )
 
         print(
             (
-                f"[monitor][{label}] score={snapshot.get('validation_score'):.6f} "
+                f"[monitor][{label}] score={validation_score:.6f} "
                 f"inflow_rmse={snapshot['boundary_monitor']['overall']['rmse']:.6f} "
                 f"inflow_mean={snapshot['boundary_monitor']['overall']['mean']:.6f} "
-                f"short_path={snapshot['short_path_monitor']['mean_abs_diff']:.6f} "
-                f"micro_above1={snapshot['micro_ray_monitor']['boundedness']['fraction_above_1']:.6f} "
-                f"random_above1={snapshot['random_validation']['boundedness']['fraction_above_1']:.6f} "
+                f"short_path={short_path_mean_abs:.6f} "
+                f"micro_above1={micro_above_one:.6f} "
+                f"random_above1={random_above_one:.6f} "
                 f"ref_rel_l2={selection_row['reference_mean_relative_l2'] if selection_row['reference_mean_relative_l2'] is not None else float('nan'):.6f}"
             ),
             flush=True,
@@ -1308,7 +2538,13 @@ def train_single_case(
         int(runtime["adam_iters"]) > 0 or int(runtime["lbfgs_max_iter"]) > 0
     ):
         _record_monitor("before_training", int(runtime["seed"]) + 1000)
-        adam_history = _run_adam_stage(
+        (
+            adam_history,
+            adam_early_stop_info,
+            x_coll,
+            adaptive_sampling_info,
+            collocation_resampling_info,
+        ) = _run_adam_stage(
             model=model,
             physics=physics,
             x_coll=x_coll,
@@ -1316,6 +2552,8 @@ def train_single_case(
             y_b=y_b,
             runtime=runtime,
             training_started_at=training_started_at,
+            monitor_callback=_record_monitor,
+            monitor_seed_base=int(runtime["seed"]) + 2000,
         )
         history.extend(adam_history)
         if adam_history and bool(runtime["save_stage_checkpoints"]):
@@ -1329,19 +2567,148 @@ def train_single_case(
             )
         if adam_history:
             _record_monitor("after_adam", int(runtime["seed"]) + 1001)
-        history.extend(
-            _run_lbfgs_stage(
-                model=model,
-                physics=physics,
-                x_coll=x_coll,
-                x_b=x_b,
-                y_b=y_b,
-                runtime=runtime,
-                training_started_at=training_started_at,
-            )
+        lbfgs_history, lbfgs_boundary_relax_info = _run_lbfgs_stage(
+            model=model,
+            physics=physics,
+            x_coll=x_coll,
+            x_b=x_b,
+            y_b=y_b,
+            runtime=runtime,
+            training_started_at=training_started_at,
+            boundary_monitor_sample_count=monitor_sample_count,
+            boundary_monitor_seed_base=int(runtime["seed"]) + 3000,
         )
+        history.extend(lbfgs_history)
         if history:
             _record_monitor("after_lbfgs", int(runtime["seed"]) + 1002)
+
+        if bool(runtime["second_stage_enabled"]) and history:
+            second_stage_runtime = _build_second_stage_runtime(runtime)
+            transform_change = _set_model_output_transform(
+                model,
+                output_transform=str(second_stage_runtime["output_transform"]),
+                output_softplus_beta=float(
+                    second_stage_runtime["output_softplus_beta"]
+                ),
+                output_offset=float(second_stage_runtime["output_offset"]),
+            )
+            second_stage_info = {
+                "enabled": True,
+                "stage": "output_constraint_correction",
+                "transform_change": transform_change,
+                "runtime": {
+                    "output_transform": second_stage_runtime["output_transform"],
+                    "output_softplus_beta": second_stage_runtime[
+                        "output_softplus_beta"
+                    ],
+                    "output_offset": second_stage_runtime["output_offset"],
+                    "adam_iters": int(second_stage_runtime["adam_iters"]),
+                    "adam_lr": float(second_stage_runtime["adam_lr"]),
+                    "lbfgs_max_iter": int(
+                        second_stage_runtime["lbfgs_max_iter"]
+                    ),
+                    "lbfgs_lr": float(second_stage_runtime["lbfgs_lr"]),
+                    "boundedness_penalty_mode": second_stage_runtime[
+                        "residual_weighting"
+                    ].get("boundedness_penalty_mode"),
+                    "notes": list(runtime.get("second_stage_notes", [])),
+                },
+                "history_start_index": len(history),
+            }
+            print(
+                (
+                    "[train][stage2] switch_output "
+                    f"{transform_change['before']['output_transform']}->"
+                    f"{transform_change['after']['output_transform']} "
+                    f"beta={transform_change['after']['output_softplus_beta']:.3f} "
+                    f"adam_iters={second_stage_runtime['adam_iters']} "
+                    f"lbfgs_max_iter={second_stage_runtime['lbfgs_max_iter']} "
+                    f"boundedness_mode="
+                    f"{second_stage_runtime['residual_weighting'].get('boundedness_penalty_mode')}"
+                ),
+                flush=True,
+            )
+            before_stage2_snapshot = _record_monitor(
+                "before_stage2_softplus",
+                int(runtime["seed"]) + 1004,
+            )
+            second_stage_info["before_stage2_validation_score"] = (
+                before_stage2_snapshot.get("validation_score")
+            )
+
+            if int(second_stage_runtime["adam_iters"]) > 0:
+                (
+                    stage2_adam_history,
+                    stage2_adam_early_stop_info,
+                    x_coll,
+                    stage2_adaptive_sampling_info,
+                    stage2_collocation_resampling_info,
+                ) = _run_adam_stage(
+                    model=model,
+                    physics=physics,
+                    x_coll=x_coll,
+                    x_b=x_b,
+                    y_b=y_b,
+                    runtime=second_stage_runtime,
+                    training_started_at=training_started_at,
+                    monitor_callback=_record_monitor,
+                    monitor_seed_base=int(runtime["seed"]) + 4000,
+                    stage_label="stage2_adam",
+                )
+                history.extend(stage2_adam_history)
+                second_stage_info["adam_early_stop"] = stage2_adam_early_stop_info
+                second_stage_info["adaptive_sampling"] = stage2_adaptive_sampling_info
+                second_stage_info["collocation_resampling"] = (
+                    stage2_collocation_resampling_info
+                )
+                if stage2_adam_history:
+                    _record_monitor(
+                        "after_stage2_softplus_adam",
+                        int(runtime["seed"]) + 1005,
+                    )
+            else:
+                second_stage_info["adam_early_stop"] = None
+                second_stage_info["adaptive_sampling"] = None
+                second_stage_info["collocation_resampling"] = None
+
+            stage2_lbfgs_history, stage2_lbfgs_boundary_relax_info = (
+                _run_lbfgs_stage(
+                    model=model,
+                    physics=physics,
+                    x_coll=x_coll,
+                    x_b=x_b,
+                    y_b=y_b,
+                    runtime=second_stage_runtime,
+                    training_started_at=training_started_at,
+                    boundary_monitor_sample_count=monitor_sample_count,
+                    boundary_monitor_seed_base=int(runtime["seed"]) + 5000,
+                    stage_label="stage2_lbfgs",
+                )
+            )
+            history.extend(stage2_lbfgs_history)
+            second_stage_info["lbfgs_boundary_relaxation"] = (
+                stage2_lbfgs_boundary_relax_info
+            )
+            second_stage_info["history_end_index"] = len(history)
+            second_stage_info["completed_steps"] = (
+                len(history) - int(second_stage_info["history_start_index"])
+            )
+            after_stage2_snapshot = _record_monitor(
+                "after_stage2_softplus",
+                int(runtime["seed"]) + 1006,
+            )
+            second_stage_info["after_stage2_validation_score"] = (
+                after_stage2_snapshot.get("validation_score")
+            )
+            if bool(runtime["save_stage_checkpoints"]):
+                model_after_second_stage_path = _save_model_artifact(
+                    model,
+                    run_dir / "model_after_second_stage.pt",
+                )
+                model_after_second_stage_state_path = _save_state_dict(
+                    model,
+                    run_dir / "model_after_second_stage_state_dict.pt",
+                )
         training_performed = bool(history)
 
     training_seconds = time.time() - training_started_at
@@ -1369,6 +2736,15 @@ def train_single_case(
 
     if history:
         save_json(history, run_dir / "training_history.json")
+    if adaptive_sampling_info is not None:
+        save_json(adaptive_sampling_info, run_dir / "adaptive_sampling_history.json")
+    if collocation_resampling_info is not None:
+        save_json(
+            collocation_resampling_info,
+            run_dir / "collocation_resampling_history.json",
+        )
+    if second_stage_info is not None:
+        save_json(second_stage_info, run_dir / "second_stage_correction.json")
 
     if monitor_history:
         save_json(monitor_history, run_dir / "training_monitor_history.json")
@@ -1411,7 +2787,11 @@ def train_single_case(
         "run_name": runtime.get("run_name"),
         "output_layout": runtime.get("output_layout"),
         "device": str(device),
+        "torch_backend": runtime.get("torch_backend", {}),
         "radiance_mode": runtime["radiance_mode"],
+        "output_transform": runtime["output_transform"],
+        "output_softplus_beta": runtime["output_softplus_beta"],
+        "output_offset": runtime["output_offset"],
         "residual_weighting": runtime["residual_weighting"],
         "loss_scaling_controls": runtime["loss_scaling_controls"],
         "physics_model": physics.describe()["physics_model"],
@@ -1420,6 +2800,11 @@ def train_single_case(
         "training_seconds": training_seconds,
         "history_length": len(history),
         "last_metrics": last_metrics,
+        "adam_early_stop": adam_early_stop_info,
+        "adaptive_sampling": adaptive_sampling_info,
+        "collocation_resampling": collocation_resampling_info,
+        "lbfgs_boundary_relaxation": lbfgs_boundary_relax_info,
+        "second_stage_correction": second_stage_info,
         "training_monitor_history_length": len(monitor_history),
         "latest_boundary_monitor": (
             None if latest_monitor is None else latest_monitor["boundary_monitor"]
@@ -1452,6 +2837,16 @@ def train_single_case(
                 if model_after_adam_state_path is None
                 else model_after_adam_state_path.name
             ),
+            "model_after_second_stage": (
+                None
+                if model_after_second_stage_path is None
+                else model_after_second_stage_path.name
+            ),
+            "model_after_second_stage_state_dict": (
+                None
+                if model_after_second_stage_state_path is None
+                else model_after_second_stage_state_path.name
+            ),
             "model_final": None if model_final_path is None else model_final_path.name,
             "model_state_dict": model_state_path.name,
             "model_best_by_validation": (
@@ -1483,6 +2878,16 @@ def train_single_case(
             if model_after_adam_state_path is None
             else model_after_adam_state_path.name
         ),
+        "model_after_second_stage": (
+            None
+            if model_after_second_stage_path is None
+            else model_after_second_stage_path.name
+        ),
+        "model_after_second_stage_state_dict": (
+            None
+            if model_after_second_stage_state_path is None
+            else model_after_second_stage_state_path.name
+        ),
         "model_final": None if model_final_path is None else model_final_path.name,
         "model_state_dict": model_state_path.name,
         "model_best_by_validation": (
@@ -1501,6 +2906,19 @@ def train_single_case(
         "boundary_sampling_summary": "boundary_sampling_summary.json",
         "training_info": "training_info.json",
         "training_history": "training_history.json" if history else None,
+        "adaptive_sampling_history": (
+            "adaptive_sampling_history.json"
+            if adaptive_sampling_info is not None
+            else None
+        ),
+        "collocation_resampling_history": (
+            "collocation_resampling_history.json"
+            if collocation_resampling_info is not None
+            else None
+        ),
+        "second_stage_correction": (
+            "second_stage_correction.json" if second_stage_info is not None else None
+        ),
         "training_monitor_history": (
             "training_monitor_history.json" if monitor_history else None
         ),
@@ -1600,6 +3018,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional single-band wavelength override in nm.",
     )
     parser.add_argument(
+        "--hidden-layers",
+        type=int,
+        default=None,
+        help=(
+            "Optional hidden-layer count override for architecture sweeps. "
+            "Leave unset to use the selected quality preset."
+        ),
+    )
+    parser.add_argument(
+        "--neurons",
+        type=int,
+        default=None,
+        help=(
+            "Optional neurons-per-hidden-layer override for architecture sweeps. "
+            "Leave unset to use the selected quality preset."
+        ),
+    )
+    parser.add_argument(
         "--n-boundary",
         type=int,
         default=None,
@@ -1624,6 +3060,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Adam learning-rate override.",
     )
     parser.add_argument(
+        "--adam-early-stop-patience",
+        type=int,
+        default=None,
+        help=(
+            "Optional Adam plateau early-stop patience override. "
+            "Use 0 to disable Adam early stopping."
+        ),
+    )
+    parser.add_argument(
+        "--adam-early-stop-warmup",
+        type=int,
+        default=None,
+        help="Optional Adam early-stop warmup step-count override.",
+    )
+    parser.add_argument(
+        "--adam-early-stop-min-delta",
+        type=float,
+        default=None,
+        help=(
+            "Optional relative improvement threshold for Adam plateau early stop. "
+            "For example 5e-4 requires about 0.05%% improvement in best loss to reset patience."
+        ),
+    )
+    parser.add_argument(
         "--lbfgs-max-iter",
         type=int,
         default=None,
@@ -1640,6 +3100,128 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional residual chunk size override for gradient accumulation.",
+    )
+    parser.add_argument(
+        "--collocation-resample-interval",
+        type=int,
+        default=None,
+        help=(
+            "Optional Adam-stage interval for rebuilding the interior collocation "
+            "batch from the configured Sobol sampling policy. Use 0 or omit to keep "
+            "the original fixed-collocation behavior. L-BFGS always uses the final "
+            "Adam collocation batch."
+        ),
+    )
+    parser.add_argument(
+        "--collocation-resample-warmup-steps",
+        type=int,
+        default=None,
+        help=(
+            "Optional number of Adam steps to complete before dynamic collocation "
+            "resampling may start."
+        ),
+    )
+    parser.add_argument(
+        "--matmul-precision",
+        default=None,
+        choices=("highest", "high", "medium"),
+        help=(
+            "Optional torch float32 matmul precision setting. "
+            "Use high on RTX 4090-class GPUs to enable TF32 acceleration for large linear layers."
+        ),
+    )
+    parser.add_argument(
+        "--output-transform",
+        default=None,
+        choices=("identity", "linear", "none", "softplus", "nonnegative_softplus", "square", "squared"),
+        help=(
+            "Optional model-output transform override. "
+            "Use softplus/nonnegative_softplus to enforce nonnegative radiance."
+        ),
+    )
+    parser.add_argument(
+        "--output-softplus-beta",
+        type=float,
+        default=None,
+        help="Optional beta parameter for the softplus output transform.",
+    )
+    parser.add_argument(
+        "--output-offset",
+        type=float,
+        default=None,
+        help="Optional additive offset after the output transform.",
+    )
+    second_stage_group = parser.add_mutually_exclusive_group()
+    second_stage_group.add_argument(
+        "--enable-second-stage",
+        action="store_true",
+        help=(
+            "Enable the optional second-stage output-constraint correction even "
+            "when the selected preset disables it."
+        ),
+    )
+    second_stage_group.add_argument(
+        "--disable-second-stage",
+        action="store_true",
+        help=(
+            "Disable the optional second-stage output-constraint correction even "
+            "when the selected preset enables it."
+        ),
+    )
+    parser.add_argument(
+        "--second-stage-output-transform",
+        default=None,
+        choices=("identity", "linear", "none", "softplus", "nonnegative_softplus", "square", "squared"),
+        help=(
+            "Output transform used after the primary Adam/L-BFGS training stages "
+            "when second-stage correction is enabled."
+        ),
+    )
+    parser.add_argument(
+        "--second-stage-output-softplus-beta",
+        type=float,
+        default=None,
+        help="Softplus beta used only by the optional second-stage correction.",
+    )
+    parser.add_argument(
+        "--second-stage-output-offset",
+        type=float,
+        default=None,
+        help="Output offset used only by the optional second-stage correction.",
+    )
+    parser.add_argument(
+        "--second-stage-adam-iters",
+        type=int,
+        default=None,
+        help="Adam iterations for the optional second-stage correction.",
+    )
+    parser.add_argument(
+        "--second-stage-adam-lr",
+        type=float,
+        default=None,
+        help="Adam learning rate for the optional second-stage correction.",
+    )
+    parser.add_argument(
+        "--second-stage-lbfgs-max-iter",
+        type=int,
+        default=None,
+        help="L-BFGS iterations for the optional second-stage correction.",
+    )
+    parser.add_argument(
+        "--second-stage-lbfgs-lr",
+        type=float,
+        default=None,
+        help="L-BFGS learning rate for the optional second-stage correction.",
+    )
+    parser.add_argument(
+        "--second-stage-boundedness-penalty-mode",
+        default=None,
+        choices=("negative_and_above_one", "negative_only"),
+        help=(
+            "Boundedness-penalty mode used only during the optional second-stage "
+            "correction. For softplus this mainly controls whether above-one "
+            "overshoot remains penalized."
+        ),
     )
     parser.add_argument(
         "--lambda-bc",
@@ -1690,6 +3272,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional L-BFGS-stage boundedness-penalty weight override.",
     )
     parser.add_argument(
+        "--boundedness-penalty-mode",
+        default=None,
+        choices=("negative_and_above_one", "negative_only"),
+        help=(
+            "Optional boundedness-penalty mode. negative_only is useful for "
+            "identity-output experiments that should discourage negative "
+            "radiance without adding an upper-bound penalty."
+        ),
+    )
+    parser.add_argument(
+        "--quadrature-weight-mode",
+        default=None,
+        choices=("sample_mean", "standard_pinn_integral"),
+        help=(
+            "Optional loss quadrature mode. sample_mean keeps the legacy plain "
+            "sample averages; standard_pinn_integral applies PINN-style "
+            "quadrature weights to BC/RTE residuals."
+        ),
+    )
+    parser.add_argument(
+        "--quadrature-solid-angle",
+        action="store_true",
+        help="Enable sin(theta) angular-measure weights for standard PINN integral losses.",
+    )
+    parser.add_argument(
+        "--disable-quadrature-solid-angle",
+        action="store_true",
+        help="Disable sin(theta) angular-measure weights even if the selected preset enables them.",
+    )
+    parser.add_argument(
+        "--quadrature-center-density-correction",
+        action="store_true",
+        help="Enable importance correction for center-enriched collocation batches.",
+    )
+    parser.add_argument(
+        "--disable-quadrature-center-density-correction",
+        action="store_true",
+        help="Disable center-density correction even if the selected preset enables it.",
+    )
+    parser.add_argument(
         "--save-stage-checkpoints",
         action="store_true",
         help=(
@@ -1712,6 +3334,50 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional random-validation ray-count override for monitor snapshots.",
     )
+    parser.add_argument(
+        "--disable-adaptive-sampling",
+        action="store_true",
+        help=(
+            "Disable residual-adaptive collocation even when the selected quality "
+            "preset enables it. This gives a precise baseline rollback switch."
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-warmup-steps",
+        type=int,
+        default=None,
+        help="Optional Adam warmup steps before residual-adaptive refresh starts.",
+    )
+    parser.add_argument(
+        "--adaptive-refresh-interval",
+        type=int,
+        default=None,
+        help="Optional Adam step interval between adaptive collocation refreshes.",
+    )
+    parser.add_argument(
+        "--adaptive-candidate-count",
+        type=int,
+        default=None,
+        help="Optional number of Sobol candidate points scored per adaptive refresh.",
+    )
+    parser.add_argument(
+        "--adaptive-fraction",
+        type=float,
+        default=None,
+        help="Optional fraction of collocation points replaced by adaptive points.",
+    )
+    parser.add_argument(
+        "--adaptive-topk-fraction",
+        type=float,
+        default=None,
+        help="Optional share of adaptive points selected by strict top-k residual.",
+    )
+    parser.add_argument(
+        "--adaptive-score-chunk-size",
+        type=int,
+        default=None,
+        help="Optional chunk size used only while scoring adaptive candidates.",
+    )
     return parser
 
 
@@ -1721,6 +3387,9 @@ def main() -> int:
     args = parser.parse_args()
     if args.dry_run:
         args.execute_training = False
+    args.torch_backend_config = _configure_torch_backend(
+        getattr(args, "matmul_precision", None)
+    )
 
     result = train_single_case(
         case_name=args.case,

@@ -10,11 +10,13 @@ import numpy as np
 import torch
 
 try:
+    from Current.Configs.detector_presets import DEFAULT_DETECTOR_PRESETS  # noqa: E402
     from Current.Configs.reference_benchmarks import get_reference_benchmark  # noqa: E402
     from Current.Configs.thermal_cases import get_thermal_case  # noqa: E402
     from Current.Solvers.Reference.pure_absorption_reference import (  # noqa: E402
         build_reference_from_ray_table,
     )
+    from Current.Utils.error_metrics import relative_error_statistics  # noqa: E402
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import load_ray_table_npz  # noqa: E402
     from Current.Utils.paths import get_artifacts_dir  # noqa: E402
@@ -25,22 +27,20 @@ except ModuleNotFoundError:  # pragma: no cover - import fallback for direct exe
     project_root_str = str(PROJECT_ROOT)
     if project_root_str not in sys.path:
         sys.path.insert(0, project_root_str)
+    from Current.Configs.detector_presets import DEFAULT_DETECTOR_PRESETS  # noqa: E402
     from Current.Configs.reference_benchmarks import get_reference_benchmark  # noqa: E402
     from Current.Configs.thermal_cases import get_thermal_case  # noqa: E402
     from Current.Solvers.Reference.pure_absorption_reference import (  # noqa: E402
         build_reference_from_ray_table,
     )
+    from Current.Utils.error_metrics import relative_error_statistics  # noqa: E402
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import load_ray_table_npz  # noqa: E402
     from Current.Utils.paths import get_artifacts_dir  # noqa: E402
 
 
 REFERENCE_NAME = "REF_PURE_ABS_UNIT_CUBE_CONSTANT"
-DEFAULT_PRESETS = (
-    "GI_LOW_INFO_4CAM_16x16",
-    "GI_MID_INFO_8CAM_24x24",
-    "GI_HIGH_INFO_12CAM_32x32",
-)
+DEFAULT_PRESETS = DEFAULT_DETECTOR_PRESETS
 SURFACE_ORDER = (
     "x_minus",
     "x_plus",
@@ -485,6 +485,9 @@ def evaluate_reference_suite_from_model(
     per_preset: dict[str, dict[str, float | int | None]] = {}
     rel_l2_values: list[float] = []
     mean_abs_values: list[float] = []
+    mean_relative_error_values: list[float] = []
+    max_relative_error_values: list[float] = []
+    relative_rmse_values: list[float] = []
     negative_fraction_values: list[float] = []
     above_one_fraction_values: list[float] = []
     for preset_name, payload in suite.items():
@@ -499,7 +502,7 @@ def evaluate_reference_suite_from_model(
         negative_count = int(np.count_nonzero(i_raw < 0.0))
         above_one_count = int(np.count_nonzero(i_raw > 1.0))
         size = max(1, int(i_raw.size))
-        per_preset[preset_name] = {
+        summary = {
             "number_of_rays": int(i_raw.size),
             "mean_abs_diff": float(np.mean(abs_diff)),
             "max_abs_diff": float(np.max(abs_diff)),
@@ -512,9 +515,17 @@ def evaluate_reference_suite_from_model(
             "count_above_1": above_one_count,
             "fraction_above_1": float(above_one_count / size),
         }
+        summary.update(relative_error_statistics(i_raw, i_ref))
+        per_preset[preset_name] = summary
         if relative_l2 is not None:
             rel_l2_values.append(float(relative_l2))
         mean_abs_values.append(float(np.mean(abs_diff)))
+        if summary["mean_relative_error"] is not None:
+            mean_relative_error_values.append(float(summary["mean_relative_error"]))
+        if summary["max_relative_error"] is not None:
+            max_relative_error_values.append(float(summary["max_relative_error"]))
+        if summary["relative_rmse"] is not None:
+            relative_rmse_values.append(float(summary["relative_rmse"]))
         negative_fraction_values.append(float(negative_count / size))
         above_one_fraction_values.append(float(above_one_count / size))
     return {
@@ -524,6 +535,21 @@ def evaluate_reference_suite_from_model(
                 None if not rel_l2_values else float(np.mean(rel_l2_values))
             ),
             "mean_mean_abs_diff": float(np.mean(mean_abs_values)),
+            "mean_mean_relative_error": (
+                None
+                if not mean_relative_error_values
+                else float(np.mean(mean_relative_error_values))
+            ),
+            "max_max_relative_error": (
+                None
+                if not max_relative_error_values
+                else float(np.max(max_relative_error_values))
+            ),
+            "mean_relative_rmse": (
+                None
+                if not relative_rmse_values
+                else float(np.mean(relative_rmse_values))
+            ),
             "mean_negative_fraction": float(np.mean(negative_fraction_values)),
             "mean_above_1_fraction": float(np.mean(above_one_fraction_values)),
         },
@@ -609,4 +635,3 @@ def build_random_validation_ray_table(
         "preset_name": np.full(n_rays, "FORMAL_RANDOM_VALIDATION", dtype=object),
         "case_name": np.full(n_rays, case_name, dtype=object),
     }
-

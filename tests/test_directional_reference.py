@@ -42,18 +42,28 @@ def test_directions_from_angles_returns_expected_cartesian_direction() -> None:
     assert directions[0, 2] == pytest.approx(0.0, abs=1.0e-12)
 
 
-def test_directional_reference_matches_closed_form_in_normalized_mode() -> None:
+def test_directional_reference_analytic_matches_fine_ray_integral_in_normalized_mode() -> None:
     query = np.array([[0.6, 0.3, 0.4, 0.5 * np.pi, 0.0]], dtype=np.float64)
-    reference = compute_directional_reference_intensity(
+    analytic = compute_directional_reference_intensity(
         query,
         kappa_lambda=2.0,
-        temperature_k=1200.0,
+        temperature_k=1800.0,
         wavelength_nm=560.0,
         radiance_mode="normalized",
+        reference_method="analytic",
     )
-    assert reference.shape == (1,)
-    expected = 1.0 - np.exp(-2.0 * 0.6)
-    assert reference[0] == pytest.approx(expected, rel=1.0e-6)
+    ray_integral = compute_directional_reference_intensity(
+        query,
+        kappa_lambda=2.0,
+        temperature_k=1800.0,
+        wavelength_nm=560.0,
+        radiance_mode="normalized",
+        reference_method="ray_integral",
+        num_steps=4096,
+    )
+    assert analytic.shape == (1,)
+    assert ray_integral.shape == (1,)
+    assert analytic[0] == pytest.approx(ray_integral[0], rel=5.0e-5, abs=5.0e-6)
 
 
 def test_run_validation_writes_reference_artifacts_without_model() -> None:
@@ -67,9 +77,11 @@ def test_run_validation_writes_reference_artifacts_without_model() -> None:
         margin=0.15,
         kappa=5.0,
         sigma_s=0.0,
-        temperature_k=1200.0,
+        temperature_k=1800.0,
         wavelength_nm=560.0,
         radiance_mode="normalized",
+        reference_method="analytic",
+        num_steps=256,
         model_path=None,
         outdir=str(tmp_path),
     )

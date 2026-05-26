@@ -7,13 +7,16 @@ Validation problem:
 - unit cube ``[0, 1]^3``
 - constant absorption ``kappa_lambda``
 - zero scattering
-- constant temperature ``T``
+- single-peak parabolic temperature field
+  ``T(x,y,z) = T_center - 600 * ((x-0.5)^2 + (y-0.5)^2 + (z-0.5)^2)``
 - cold / vacuum incoming boundary
 
 For a query point ``r`` and direction ``s``, let ``ell(r, s)`` denote the
-backward path length from ``r`` to the upstream boundary along ``-s``. Then
+backward path length from ``r`` to the upstream boundary along ``-s``. The
+directional reference is then the characteristic line integral
 
-    I_lambda(r, s) = I_b,lambda(T) * (1 - exp(-kappa_lambda * ell(r, s)))
+    I_lambda(r, s) = integral_0^ell kappa_lambda I_b,lambda(T(r-tau s))
+                      exp(-kappa_lambda tau) dtau
 
 Stage 1B.2 turns this from code-level logic into an auditable evidence chain by
 saving query points, reference intensities, and optional model-comparison
@@ -38,6 +41,10 @@ try:
         RadTrans3D_ThermalSingleBandPhysics,
     )
     from Current.Models.ModelClassTorch2 import Pinns  # noqa: E402
+    from Current.Solvers.Reference.pure_absorption_reference import (  # noqa: E402
+        evaluate_directional_reference_analytic,
+        evaluate_directional_reference_ray_integral,
+    )
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir  # noqa: E402
@@ -49,6 +56,10 @@ except ModuleNotFoundError:
         RadTrans3D_ThermalSingleBandPhysics,
     )
     from Current.Models.ModelClassTorch2 import Pinns  # noqa: E402
+    from Current.Solvers.Reference.pure_absorption_reference import (  # noqa: E402
+        evaluate_directional_reference_analytic,
+        evaluate_directional_reference_ray_integral,
+    )
     from Current.Utils.infer_intensity_points import infer_intensity_points  # noqa: E402
     from Current.Utils.io_formats import save_json  # noqa: E402
     from Current.Utils.paths import ensure_dir, get_artifacts_dir  # noqa: E402
@@ -99,14 +110,15 @@ def compute_directional_reference_intensity(
     temperature_k: float,
     wavelength_nm: float,
     radiance_mode: str = "scientific",
+    reference_method: str = "analytic",
+    num_steps: int = 256,
 ) -> np.ndarray:
-    """Evaluate the constant-medium pure-absorption reference intensity."""
+    """Evaluate the spatial-temperature pure-absorption reference intensity."""
     query_coords = np.asarray(query_coords, dtype=np.float64)
     if query_coords.ndim != 2 or query_coords.shape[1] != 5:
         raise ValueError("query_coords must have shape [N, 5].")
 
     directions = directions_from_angles(query_coords[:, 3], query_coords[:, 4])
-    path_length = unit_cube_backward_path_length(query_coords[:, :3], directions)
     physics = RadTrans3D_ThermalSingleBandPhysics(
         kappa_lambda_default=kappa_lambda,
         sigma_s_lambda_default=0.0,
@@ -119,11 +131,26 @@ def compute_directional_reference_intensity(
         n_phi=8,
         dev=torch.device("cpu"),
     )
-    ib_value = physics.blackbody_radiance_lambda(
-        torch.tensor([temperature_k], dtype=torch.float32),
-        unit_mode=radiance_mode,
-    )[0].item()
-    return ib_value * (1.0 - np.exp(-float(kappa_lambda) * path_length))
+    if reference_method == "analytic":
+        values, _ = evaluate_directional_reference_analytic(
+            query_coords[:, :3],
+            directions,
+            physics=physics,
+            kappa=float(kappa_lambda),
+            boundary_inflow_value=0.0,
+        )
+        return values
+    if reference_method == "ray_integral":
+        values, _ = evaluate_directional_reference_ray_integral(
+            query_coords[:, :3],
+            directions,
+            physics=physics,
+            kappa=float(kappa_lambda),
+            boundary_inflow_value=0.0,
+            num_steps=int(num_steps),
+        )
+        return values
+    raise ValueError("reference_method must be 'analytic' or 'ray_integral'.")
 
 
 def generate_query_points(
@@ -146,7 +173,13 @@ def generate_query_points(
 
 
 def _network_properties(
-    hidden_layers: int, neurons: int, activation: str, batch_size: int
+    hidden_layers: int,
+    neurons: int,
+    activation: str,
+    batch_size: int,
+    output_transform: str = "identity",
+    output_softplus_beta: float = 4.0,
+    output_offset: float = 0.0,
 ) -> dict[str, object]:
     """Return the legacy-compatible network configuration structure."""
     return {
@@ -158,6 +191,9 @@ def _network_properties(
         "batch_size": batch_size,
         "epochs": 1,
         "activation": activation,
+        "output_transform": output_transform,
+        "output_softplus_beta": float(output_softplus_beta),
+        "output_offset": float(output_offset),
     }
 
 
@@ -194,6 +230,11 @@ def _build_model_from_state_dict(
             neurons=neurons,
             activation=activation,
             batch_size=max(1, batch_size),
+            output_transform=str(resolved_runtime.get("output_transform", "identity")),
+            output_softplus_beta=float(
+                resolved_runtime.get("output_softplus_beta", 4.0)
+            ),
+            output_offset=float(resolved_runtime.get("output_offset", 0.0)),
         ),
     )
     state_dict = (
@@ -325,8 +366,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--temperature-k",
         type=float,
-        default=1200.0,
-        help="Constant medium temperature in kelvin.",
+        default=1800.0,
+        help="Center temperature in kelvin for the single-peak parabolic field.",
     )
     parser.add_argument(
         "--wavelength-nm",
@@ -339,6 +380,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("scientific", "normalized"),
         default="scientific",
         help="Reference radiance mode. Normalized mode is debug/engineering only.",
+    )
+    parser.add_argument(
+        "--reference-method",
+        choices=("analytic", "ray_integral"),
+        default="analytic",
+        help="Reference integration method for the spatial-temperature field.",
+    )
+    parser.add_argument(
+        "--num-steps",
+        type=int,
+        default=256,
+        help="Midpoint steps used when --reference-method ray_integral is selected.",
     )
     parser.add_argument(
         "--model-path",
@@ -404,6 +457,8 @@ def run_validation(args: argparse.Namespace) -> dict[str, object]:
             temperature_k=float(args.temperature_k),
             wavelength_nm=float(args.wavelength_nm),
             radiance_mode=str(args.radiance_mode),
+            reference_method=str(args.reference_method),
+            num_steps=int(args.num_steps),
         )
 
     np.save(outdir / "query_points.npy", query_points)
@@ -412,11 +467,13 @@ def run_validation(args: argparse.Namespace) -> dict[str, object]:
 
     summary: dict[str, object] = {
         "case_name": str(args.case_name),
-        "validation_problem": "constant_medium_pure_absorption_unit_cube",
+        "validation_problem": "single_peak_parabolic_pure_absorption_unit_cube",
         "wavelength_nm": float(args.wavelength_nm),
         "kappa": float(args.kappa),
         "sigma_s": float(args.sigma_s),
         "temperature": float(args.temperature_k),
+        "reference_method": str(args.reference_method),
+        "num_steps": int(args.num_steps),
         "radiance_mode": str(args.radiance_mode),
         "number_of_query_points": int(query_points.shape[0]),
         "whether_model_comparison_was_run": False,
@@ -430,7 +487,8 @@ def run_validation(args: argparse.Namespace) -> dict[str, object]:
         "reference_mean": float(np.mean(reference_I)),
         "notes": [
             "This is a directional-intensity validation target for I(x,y,z,theta,phi), not an incident-radiation G target.",
-            "Cold/vacuum inflow and constant-medium pure absorption are Stage 1B.2 first-pass validation assumptions.",
+            "Cold/vacuum inflow and pure absorption are Stage 1B.2 first-pass validation assumptions.",
+            "The active Chapter 5 default temperature field is a single-peak parabolic profile centered at (0.5,0.5,0.5).",
         ],
     }
     if query_reused:
