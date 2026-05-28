@@ -9,12 +9,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "Current" / "Evaluation" / "generate_ccd_synthetic_dataset.py"
 MODEL_RUN = ROOT / "Results" / "Chapter5_Forward_SlightlyStronger" / "TH_A" / "smoke"
 
 
 def test_boundary_detector_dataset_generation_smoke() -> None:
+    if not MODEL_RUN.exists():
+        pytest.skip(
+            "local forward PINN checkpoint is not part of the curated GitHub context"
+        )
+
     outdir = ROOT / ".pytest_tmp_boundary_detector_dataset"
     shutil.rmtree(outdir, ignore_errors=True)
     try:

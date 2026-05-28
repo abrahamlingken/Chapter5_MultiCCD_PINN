@@ -28,6 +28,11 @@ Codex_Stage2A_R_Prompt.md
 # Generated scientific outputs
 Artifacts/
 Results/
+docs/logs/
+*.log
+*.log.stderr
+*.err.log
+*.out.log
 
 # Local reference package and large PDFs
 反问题_透射黑体/
