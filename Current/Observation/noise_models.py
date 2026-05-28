@@ -19,7 +19,7 @@ def add_multiplicative_gaussian_noise(
         I_mea = I_exa * (1 + mu * sigma_percent / 2.576)
 
     Practical convention:
-        If ``sigma_percent > 1``, it is interpreted as a percentage value
+        If ``sigma_percent >= 1``, it is interpreted as a percentage value
         (for example ``5`` means 5%) and converted to ``0.05`` internally.
     """
     I_exa = np.asarray(I_exa, dtype=np.float64)
@@ -29,7 +29,7 @@ def add_multiplicative_gaussian_noise(
         raise ValueError("sigma_percent must be non-negative.")
 
     sigma_fraction = float(sigma_percent)
-    if sigma_fraction > 1.0:
+    if sigma_fraction >= 1.0:
         sigma_fraction /= 100.0
     if rng is None:
         rng = np.random.default_rng()
